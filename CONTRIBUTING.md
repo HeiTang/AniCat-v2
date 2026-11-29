@@ -122,6 +122,12 @@ AniCat-v2 是一個 CLI 下載工具，不是一次性的腳本集合。任何�
    - 新增 options 時要補 validation tests。
    - 若要加入真實 HTML fixture，只保留 parser 必要 DOM 片段，不提交整頁 response、cookie、短期 token 或下載影片。
 
+## 來源狀態排程
+
+`GitHub Pages` workflow 每天台灣時間 06:15 在 `main` 檢查來源首頁，發布 README 會顯示的狀態標籤。README 表格下方的檢查時間會隨成功發布更新，可到 Actions 查看各站 HTTP 結果。
+
+GitHub 可能延後或略過排程，也會在公開 repo 超過 60 天沒有活動後自動停用排程。若標籤超過兩天未更新，先檢查 workflow 是否仍啟用與最近的部署結果。需要時執行 `gh workflow enable pages.yml`，再用 `gh workflow run pages.yml --ref main` 手動更新。 [GitHub 排程說明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
 ## 程式風格
 
 - 使用型別註記，並讓 `pyright` standard 通過。
