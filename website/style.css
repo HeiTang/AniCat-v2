@@ -423,6 +423,16 @@ thead {
 tbody th {
   font-family: ui-monospace, monospace;
 }
+.source-badge,
+.source-checked-at img {
+  display: block;
+}
+.source-checked-at {
+  margin: 14px 0 0;
+}
+.source-checked-at a {
+  display: inline-block;
+}
 .faq {
   display: grid;
   grid-template-columns: 1fr 1.4fr;
@@ -508,10 +518,6 @@ footer {
   th,
   td {
     padding: 17px 9px;
-    min-width: 95px;
-  }
-  td:last-child {
-    min-width: 200px;
   }
   footer {
     flex-wrap: wrap;
