@@ -6,6 +6,9 @@ on:
     paths:
       - "website/**"
       - ".github/workflows/pages.yml"
+      - ".github/scripts/source_status.py"
+  schedule:
+    - cron: "15 22 * * *" # 06:15 in Taiwan
   workflow_dispatch:
 
 permissions:
@@ -30,6 +33,9 @@ jobs:
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v6
+
+      - name: Check source websites
+        run: python3 .github/scripts/source_status.py website/status
 
       - name: Upload website
         uses: actions/upload-pages-artifact@v5
