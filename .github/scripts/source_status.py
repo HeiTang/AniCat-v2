@@ -3,8 +3,9 @@
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape
@@ -27,7 +28,7 @@ def probe(host: str) -> tuple[bool, str]:
     except HTTPError as error:
         with error:
             return False, f"HTTP {error.code}"
-    except (URLError, TimeoutError):
+    except (OSError, HTTPException):
         return False, "連線失敗"
 
 

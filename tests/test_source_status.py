@@ -4,6 +4,7 @@ import io
 import runpy
 import unittest
 from email.message import Message
+from http.client import RemoteDisconnected
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
@@ -33,6 +34,7 @@ class SourceStatusTests(unittest.TestCase):
                 "HTTP 522",
             ),
             (URLError("DNS lookup failed"), False, "連線失敗"),
+            (RemoteDisconnected("closed before headers"), False, "連線失敗"),
         )
         for response, reachable, detail in cases:
             with self.subTest(detail=detail), patch("urllib.request.urlopen") as urlopen:
