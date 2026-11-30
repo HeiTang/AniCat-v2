@@ -1,0 +1,160 @@
+import unittest
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
+from pathlib import Path
+from queue import Queue
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+import requests
+
+from anicat.cli import EXIT_FAILURE, main
+from anicat.client import Anime1Client
+from anicat.errors import AniCatError, FetchError, ParseError
+from anicat.gui import GuiEvent, run_download
+from anicat.hls import parse_hls_episode
+from anicat.models import DownloadResult
+from anicat.options import DownloadOptions
+from anicat.service import AniCatService
+from anicat.urls import ensure_supported_url, is_episode_url, is_season_url
+
+BASE = "https://anime1.one"
+SEASON = f"{BASE}/123/"
+EPISODE = f"{BASE}/123-10002000"
+PLAYER = f"{BASE}/_player_y_/456"
+PLAYLIST = "https://cdn.example/video/index.m3u8"
+TITLE = '<h1 class="entry-title">動畫 [02]</h1>'
+EPISODE_HTML = TITLE + '<iframe src="/_player_y_/456"></iframe>'
+PLAYER_HTML = f'<video class="video-js"><source src="{PLAYLIST}"></video>'
+
+
+class Anime1OneTests(unittest.TestCase):
+    def test_url_shapes(self):
+        self.assertTrue(is_episode_url(f"{EPISODE}/?share=1#disqus_thread"))
+        self.assertFalse(is_season_url(EPISODE))
+        self.assertTrue(is_season_url(SEASON))
+        self.assertTrue(is_season_url(f"{SEASON}page/2"))
+        self.assertFalse(is_episode_url(SEASON))
+
+        for url in (
+            f"{BASE}/",
+            f"{BASE}/123-01-0002",
+            f"{BASE}/foo-10002000",
+            f"{BASE}/123-10002000;extra",
+            f"{BASE}/_player_y_/456",
+            "https://anime1.one.example/123/",
+            "https://user@anime1.one/123/",
+            "https://anime1.one:8443/123/",
+        ):
+            with self.subTest(url=url), self.assertRaises(AniCatError):
+                ensure_supported_url(url)
+
+    def test_season_uses_canonical_urls_and_deduplicates_across_inputs_and_pages(self):
+        client = Mock()
+        client.get_page.side_effect = {
+            SEASON: """
+                <h2 class="entry-title"><a rel="bookmark" href="/123-10002000">2</a></h2>
+                <h2 class="entry-title"><a rel="bookmark" href="/987-10003000">other show</a></h2>
+                <a rel="bookmark" href="/123-10003000">outside the entry title</a>
+                <div class="nav-previous"><a href="/123/page/2">上一頁</a></div>
+            """,
+            f"{SEASON}page/2": """
+                <h2 class="entry-title"><a rel="bookmark" href="/123-10002000/?share=1#x">2</a></h2>
+                <h2 class="entry-title"><a rel="bookmark" href="/123-10001000">1</a></h2>
+            """,
+        }.__getitem__
+        service = AniCatService(DownloadOptions(Path()), client_factory=lambda: client)
+
+        self.assertEqual(
+            service.collect_episode_urls(["http://www.anime1.one/123", f"{EPISODE}/?share=1#x"]),
+            [EPISODE, f"{BASE}/123-10001000"],
+        )
+        self.assertEqual(
+            [call.args[0] for call in client.get_page.call_args_list],
+            [SEASON, f"{SEASON}page/2"],
+        )
+
+    def test_pagination_rejects_different_series(self):
+        client = Mock()
+        client.get_page.return_value = (
+            f'<h2 class="entry-title"><a rel="bookmark" href="{EPISODE}">2</a></h2>'
+            '<div class="nav-previous"><a href="/987/page/2">上一頁</a></div>'
+        )
+        service = AniCatService(DownloadOptions(Path()), client_factory=lambda: client)
+        with self.assertRaisesRegex(ParseError, "outside the requested series"):
+            service.collect_episode_urls([SEASON])
+        client.get_page.assert_called_once_with(SEASON)
+
+    def test_absent_or_external_player_fails_without_fetch(self):
+        fetch = Mock()
+        for html in (TITLE, TITLE + '<iframe src="https://example.com/_player_y_/456"></iframe>'):
+            with self.subTest(html=html), self.assertRaisesRegex(ParseError, "missing.*HLS player"):
+                parse_hls_episode(html, EPISODE, fetch)
+        fetch.assert_not_called()
+
+    def test_invalid_player_playlist_is_rejected(self):
+        fetch = Mock(return_value='<video><source src="file:///tmp/episode.m3u8"></video>')
+        with self.assertRaisesRegex(ParseError, "invalid HLS playlist URL"):
+            parse_hls_episode(EPISODE_HTML, EPISODE, fetch)
+        fetch.assert_called_once_with(PLAYER)
+
+    @patch("anicat.service.download_hls_episode")
+    @patch("anicat.gui.find_ffmpeg", return_value="ffmpeg")
+    @patch.object(Anime1Client, "get_page")
+    def test_gui_queues_canonical_url_and_uses_hls(self, get_page, _ffmpeg, download):
+        get_page.side_effect = {EPISODE: EPISODE_HTML, PLAYER: PLAYER_HTML}.__getitem__
+        download.side_effect = lambda episode, output, **kwargs: DownloadResult(
+            episode, output / "video.mp4", "downloaded", 42, 42
+        )
+        events: Queue[GuiEvent | None] = Queue()
+
+        run_download([f"{EPISODE}/?share=1#x"], Path(), events)
+
+        item_events = []
+        while (event := events.get_nowait()) is not None:
+            if event.kind == "item":
+                item_events.append((event.url, event.state))
+        self.assertEqual(
+            item_events, [(EPISODE, "queued"), (EPISODE, "resolving"), (EPISODE, "done")]
+        )
+        download.assert_called_once()
+        episode = download.call_args.args[0]
+        self.assertEqual((episode.stream_type, episode.stream_url), ("hls", PLAYLIST))
+
+    def test_site_html_redirect_is_not_followed(self):
+        session = Mock(spec=requests.Session)
+        redirect = requests.Response()
+        redirect.status_code = 302
+        redirect.headers["Location"] = "https://example.com/redirected-player"
+        redirect.raw = BytesIO()
+        session.request.return_value = redirect
+
+        with self.assertRaisesRegex(FetchError, "unexpected redirect"):
+            Anime1Client(session=session).get_page(PLAYER)
+        session.request.assert_called_once()
+        self.assertFalse(session.request.call_args.kwargs["allow_redirects"])
+
+    @patch("anicat.hls_downloader.find_ffmpeg", return_value="ffmpeg")
+    @patch("anicat.hls_downloader.requests.get")
+    @patch.object(Anime1Client, "get_page")
+    def test_cli_reports_unavailable_and_invalid_playlist(self, get_page, get_playlist, _ffmpeg):
+        get_page.side_effect = {EPISODE: EPISODE_HTML, PLAYER: PLAYER_HTML}.__getitem__
+        for status, expected in ((404, "could not fetch HLS playlist"), (200, "not complete")):
+            response = requests.Response()
+            response.status_code = status
+            response.raw = BytesIO(b"<html>unavailable</html>")
+            get_playlist.return_value = response
+            with (
+                self.subTest(status=status),
+                self.assertLogs("anicat.service", level="WARNING") as logs,
+                redirect_stdout(StringIO()),
+                TemporaryDirectory() as output,
+            ):
+                code = main(
+                    ["--no-progress", "--retries", "0", "-o", output, f"{EPISODE}/?share=1#x"]
+                )
+                self.assertEqual(code, EXIT_FAILURE)
+                self.assertIn(expected, logs.output[0])
+                self.assertEqual(list(Path(output).iterdir()), [])
+        self.assertEqual(get_playlist.call_args.args, (PLAYLIST,))
+        self.assertEqual(get_playlist.call_args.kwargs["headers"], {"Referer": EPISODE})

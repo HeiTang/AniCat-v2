@@ -1,10 +1,11 @@
-"""Parse the HLS player pages used by anime1.cc and anime1.in."""
+"""Parse Anime1 HLS players and season listings."""
 
+import re
 from urllib.parse import parse_qs, urljoin, urlparse
 
 from .errors import ParseError
 from .extractor import PageFetcher, parse_html
-from .urls import dedupe, is_episode_url, source_kind
+from .urls import canonicalize_anime1_one_url, dedupe, is_episode_url, is_season_url, source_kind
 
 
 def validate_playlist_url(value: str, base_url: str) -> str:
@@ -33,7 +34,9 @@ def parse_hls_episode(html: str, page_url: str, fetch_page: PageFetcher) -> tupl
         raise ParseError("episode page is missing title")
 
     players = [iframe.get("src") for iframe in soup.select("iframe[src]")]
-    if source_kind(page_url) == "anime1_in" and urlparse(page_url).fragment == "other":
+    kind = source_kind(page_url)
+    page = urlparse(page_url)
+    if kind == "anime1_in" and page.fragment == "other":
         alternatives = soup.select("button.play-select[url]")
         if len(alternatives) < 2:
             raise ParseError("requested alternate player is missing from the episode page")
@@ -46,10 +49,13 @@ def parse_hls_episode(html: str, page_url: str, fetch_page: PageFetcher) -> tupl
         player = urlparse(player_url)
         if (
             player.scheme not in {"http", "https"}
-            or player.netloc != urlparse(page_url).netloc
+            or player.netloc != page.netloc
+            or (kind == "anime1_one" and player.scheme != page.scheme)
             or player.username is not None
             or player.password is not None
         ):
+            continue
+        if kind == "anime1_one" and not re.fullmatch(r"/_player_[xy]_/[0-9]+", player.path):
             continue
         if player.path == "/_player":
             values = parse_qs(player.query).get("url", [])
@@ -73,7 +79,8 @@ def collect_hls_episode_urls(fetch_page: PageFetcher, url: str) -> list[str]:
     current: str | None = url
     visited: set[str] = set()
     episodes: list[str] = []
-    is_cc = source_kind(url) == "anime1_cc"
+    kind = source_kind(url)
+    is_cc = kind == "anime1_cc"
     while current:
         if current in visited:
             raise ParseError("season pagination loop detected")
@@ -91,10 +98,11 @@ def collect_hls_episode_urls(fetch_page: PageFetcher, url: str) -> list[str]:
             target = urlparse(candidate)
             if (
                 target.netloc == parsed.netloc
+                and (kind != "anime1_one" or target.scheme == parsed.scheme)
                 and (is_cc or target.path.startswith(f"/{series}-"))
                 and is_episode_url(candidate)
             ):
-                found.append(candidate)
+                found.append(canonicalize_anime1_one_url(candidate))
         if not found:
             raise ParseError(f"season page returned no episode links: {current}")
         episodes.extend(found)
@@ -120,6 +128,8 @@ def collect_hls_episode_urls(fetch_page: PageFetcher, url: str) -> list[str]:
                 or target.scheme != parsed.scheme
                 or not target.path.startswith(f"/{series}/")
                 or not page_number.isdigit()
+                or (kind == "anime1_one" and not is_season_url(current))
             ):
                 raise ParseError("season pagination points outside the requested series")
+            current = canonicalize_anime1_one_url(current)
     return dedupe(episodes)

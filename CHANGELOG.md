@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- CLI 與桌面版新增 anime1.one 單集和整季下載，自動展開分頁並轉存 HLS 為 MP4。
+
 ## 0.4.0
 
 ### Added

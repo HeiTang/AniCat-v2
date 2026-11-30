@@ -13,7 +13,13 @@ from bs4 import BeautifulSoup, FeatureNotFound
 
 from .errors import ParseError
 from .models import Episode
-from .urls import ANIME1_ME_SOURCE, ANIME1_PW_SOURCE, SourceKind, source_kind
+from .urls import (
+    ANIME1_ME_SOURCE,
+    ANIME1_PW_SOURCE,
+    SourceKind,
+    canonicalize_anime1_one_url,
+    source_kind,
+)
 
 ACCESS_COOKIE_NAMES = ("e", "p", "h")
 SET_COOKIE_SEPARATOR_PATTERN = re.compile(r",\s*(?=[^=;,\s]+=)")
@@ -319,7 +325,7 @@ class Anime1PwExtractor:
 
 
 class Anime1HlsExtractor:
-    """Resolve HLS episodes from anime1.cc and anime1.in."""
+    """Resolve HLS episodes from anime1.cc, anime1.in and anime1.one."""
 
     def __init__(self, client: EpisodeSource) -> None:
         self.client = client
@@ -327,11 +333,12 @@ class Anime1HlsExtractor:
     def season_episode_urls(self, url: str) -> list[str]:
         from .hls import collect_hls_episode_urls
 
-        return collect_hls_episode_urls(self.client.get_page, url)
+        return collect_hls_episode_urls(self.client.get_page, canonicalize_anime1_one_url(url))
 
     def episode(self, url: str) -> Episode:
         from .hls import parse_hls_episode
 
+        url = canonicalize_anime1_one_url(url)
         stream_url, title = parse_hls_episode(self.client.get_page(url), url, self.client.get_page)
         return Episode(page_url=url, title=title, stream_url=stream_url, stream_type="hls")
 
@@ -345,6 +352,7 @@ class Anime1Extractor:
             ANIME1_PW_SOURCE: Anime1PwExtractor(client),
             "anime1_cc": Anime1HlsExtractor(client),
             "anime1_in": Anime1HlsExtractor(client),
+            "anime1_one": Anime1HlsExtractor(client),
         }
 
     def season_episode_urls(self, url: str) -> list[str]:

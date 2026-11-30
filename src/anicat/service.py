@@ -13,7 +13,13 @@ from .extractor import Anime1Extractor, EpisodeSource
 from .hls_downloader import download_hls_episode
 from .models import DownloadProgressEvent, DownloadStageCallback, JobReport
 from .options import DownloadOptions
-from .urls import dedupe, ensure_supported_url, is_episode_url, is_season_url
+from .urls import (
+    canonicalize_anime1_one_url,
+    dedupe,
+    ensure_supported_url,
+    is_episode_url,
+    is_season_url,
+)
 
 DownloadProgress = Callable[[DownloadProgressEvent], None]
 JobDone = Callable[["JobReport"], None]
@@ -60,7 +66,7 @@ class AniCatService:
                     episode_urls.extend(extractor.season_episode_urls(url))
                 elif is_episode_url(url):
                     LOGGER.debug("Adding episode URL: %s", url)
-                    episode_urls.append(url)
+                    episode_urls.append(canonicalize_anime1_one_url(url))
 
             deduped_urls = dedupe(episode_urls)
             LOGGER.info("Collected %d episode URL(s)", len(deduped_urls))
