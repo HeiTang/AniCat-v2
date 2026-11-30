@@ -31,7 +31,6 @@ from .models import (
     DownloadStageCallback,
     Episode,
 )
-from .urls import source_kind
 
 _MAX_MASTER_VARIANT_DEPTH = 3
 _HLS_DURATION_TOLERANCE = 0.25
@@ -473,10 +472,9 @@ def download_hls_episode(
 ) -> DownloadResult:
     """Remux a playlist to MP4 with bounded full-session retries."""
 
-    referer, fragment = urldefrag(episode.page_url)
+    referer = urldefrag(episode.page_url).url
     path = target_path(output_dir, episode.title)
-    if fragment == "other" and source_kind(referer) == "anime1_one":
-        suffix = " [other]"
+    if suffix := episode.output_suffix:
         stem = path.stem[: DEFAULT_MAX_FILENAME_STEM_LENGTH - len(suffix)].rstrip(" .")
         if (stem + suffix).casefold() == path.stem.casefold():
             # The title can already contain the marker at the truncation boundary.

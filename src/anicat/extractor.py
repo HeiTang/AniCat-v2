@@ -340,8 +340,14 @@ class Anime1HlsExtractor:
 
         url = canonicalize_anime1_one_url(url)
         html = self.client.get_page(urldefrag(url).url)
-        stream_url, title = parse_hls_episode(html, url, self.client.get_page)
-        return Episode(page_url=url, title=title, stream_url=stream_url, stream_type="hls")
+        stream_url, title, output_suffix = parse_hls_episode(html, url, self.client.get_page)
+        return Episode(
+            page_url=url,
+            title=title,
+            stream_url=stream_url,
+            stream_type="hls",
+            output_suffix=output_suffix,
+        )
 
 
 class Anime1Extractor:

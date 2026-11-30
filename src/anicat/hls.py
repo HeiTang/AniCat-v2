@@ -25,8 +25,8 @@ def validate_playlist_url(value: str, base_url: str) -> str:
     return url
 
 
-def parse_hls_episode(html: str, page_url: str, fetch_page: PageFetcher) -> tuple[str, str]:
-    """Resolve a supported player iframe into a playlist and episode title."""
+def parse_hls_episode(html: str, page_url: str, fetch_page: PageFetcher) -> tuple[str, str, str]:
+    """Resolve a player into a playlist, episode title, and output suffix."""
 
     soup = parse_html(html)
     title = soup.select_one("h1.entry-title") or soup.select_one("h2.entry-title")
@@ -36,13 +36,18 @@ def parse_hls_episode(html: str, page_url: str, fetch_page: PageFetcher) -> tupl
     players = [iframe.get("src") for iframe in soup.select("iframe[src]")]
     kind = source_kind(page_url)
     page = urlparse(page_url)
+    output_suffix = ""
     if kind in {"anime1_in", "anime1_one"} and page.fragment == "other":
         selector = "button.play-select" if kind == "anime1_one" else "button.play-select[url]"
         alternatives = soup.select(selector)
         if len(alternatives) >= 2:
             players = [alternatives[1].get("url")]
+            if kind == "anime1_one":
+                output_suffix = " [other]"
         elif kind == "anime1_in":
             raise ParseError("requested alternate player is missing from the episode page")
+        else:
+            output_suffix = " [other fallback]"
 
     for src in players:
         if not isinstance(src, str):
@@ -62,13 +67,21 @@ def parse_hls_episode(html: str, page_url: str, fetch_page: PageFetcher) -> tupl
         if player.path == "/_player":
             values = parse_qs(player.query).get("url", [])
             if values:
-                return validate_playlist_url(values[0], player_url), title.get_text(" ", strip=True)
+                return (
+                    validate_playlist_url(values[0], player_url),
+                    title.get_text(" ", strip=True),
+                    output_suffix,
+                )
         elif player.path.startswith(("/_player_x_/", "/_player_y_/")):
             player_soup = parse_html(fetch_page(player_url))
             for source in player_soup.select("video source[src]"):
                 value = source.get("src")
                 if isinstance(value, str) and urlparse(value).path.lower().endswith(".m3u8"):
-                    return validate_playlist_url(value, player_url), title.get_text(" ", strip=True)
+                    return (
+                        validate_playlist_url(value, player_url),
+                        title.get_text(" ", strip=True),
+                        output_suffix,
+                    )
     raise ParseError("episode page is missing a supported HLS player")
 
 

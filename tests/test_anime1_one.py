@@ -123,10 +123,11 @@ class Anime1OneTests(unittest.TestCase):
         for buttons in ("", DEFAULT_BUTTON):
             with self.subTest(buttons=buttons):
                 fetch = Mock(return_value=PLAYER_HTML)
-                playlist, _title = parse_hls_episode(
+                playlist, _title, suffix = parse_hls_episode(
                     EPISODE_HTML + buttons, f"{EPISODE}#other", fetch
                 )
                 self.assertEqual(playlist, PLAYLIST)
+                self.assertEqual(suffix, " [other fallback]")
                 fetch.assert_called_once_with(PLAYER)
 
     def test_invalid_second_button_is_not_fetched_or_replaced_by_another_player(self):
@@ -248,6 +249,7 @@ class Anime1OneOutputTests(unittest.TestCase):
         self.output = Path(directory)
         self.default_path = self.output / "動畫 [02].mp4"
         self.alternate_path = self.output / "動畫 [02] [other].mp4"
+        self.fallback_path = self.output / "動畫 [02] [other fallback].mp4"
         self.pages = {
             EPISODE: EPISODE_HTML + DEFAULT_BUTTON + ALTERNATE_BUTTON,
             PLAYER: PLAYER_HTML,
@@ -296,13 +298,13 @@ class Anime1OneOutputTests(unittest.TestCase):
         self.assertEqual(self.run_cli(EPISODE, f"{EPISODE}#other"), EXIT_OK)
         self.preflight.assert_not_called()
 
-        # Retrying an explicit #other still targets its own file if the site falls back.
         self.pages[EPISODE] = EPISODE_HTML
         self.default_path.write_bytes(b"keep this default")
         attempts = []
 
         def retry(command):
             self.assertEqual(self.alternate_path.read_bytes(), b"alternate bytes")
+            self.assertFalse(self.fallback_path.exists())
             attempts.append(command)
             if len(attempts) == 1:
                 return subprocess.CompletedProcess(command, 1), "", ()
@@ -312,8 +314,20 @@ class Anime1OneOutputTests(unittest.TestCase):
             self.assertEqual(self.run_cli("--overwrite", f"{EPISODE}#other"), EXIT_OK)
         self.assertEqual(len(attempts), 2)
         self.assertEqual(self.default_path.read_bytes(), b"keep this default")
-        self.assertEqual(self.alternate_path.read_bytes(), b"default bytes")
-        self.assertEqual(set(self.output.iterdir()), {self.default_path, self.alternate_path})
+        self.assertEqual(self.alternate_path.read_bytes(), b"alternate bytes")
+        self.assertEqual(self.fallback_path.read_bytes(), b"default bytes")
+
+    def test_cli_downloads_alternate_when_it_returns_after_fallback(self):
+        full_page = self.pages[EPISODE]
+        self.pages[EPISODE] = EPISODE_HTML
+        self.assertEqual(self.run_cli(f"{EPISODE}#other"), EXIT_OK)
+        self.assertEqual(self.fallback_path.read_bytes(), b"default bytes")
+        self.assertFalse(self.alternate_path.exists())
+
+        self.pages[EPISODE] = full_page
+        self.assertEqual(self.run_cli(f"{EPISODE}#other"), EXIT_OK)
+        self.assertEqual(self.alternate_path.read_bytes(), b"alternate bytes")
+        self.assertEqual(self.fallback_path.read_bytes(), b"default bytes")
 
     def test_gui_concurrent_downloads_preserve_both_streams(self):
         barrier = Barrier(2, timeout=5)
