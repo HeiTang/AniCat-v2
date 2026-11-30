@@ -2,7 +2,17 @@
 
 ## Unreleased
 
-- CLI 與桌面版新增 anime1.one 單集和整季下載，自動展開分頁並轉存 HLS 為 MP4。
+## 0.5.0
+
+### Added
+
+- CLI 與桌面版新增 `anime1.one` 單集和整季下載，自動展開分頁並將 HLS 轉存為 MP4。
+- `anime1.one` 單集網址加 `#other` 可選分流 2，輸出以 ` [other].mp4` 結尾。只有預設分流時會回退，並以 ` [other fallback].mp4` 結尾。這兩種輸出都能與預設檔案並存。
+- 官網由 GitHub Pages 發布，README 與官網顯示每日來源首頁連線檢查結果。
+
+### Changed
+
+- README 與官網標示 `anime1.me` 停運，依賴該站目錄的 `anicat search` 目前無法使用。
 
 ## 0.4.0
 

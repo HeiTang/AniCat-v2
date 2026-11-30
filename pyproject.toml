@@ -1,6 +1,6 @@
 [project]
 name = "anicat"
-version = "0.4.0"
+version = "0.5.0"
 description = "Anime1 desktop and command-line downloader."
 authors = [
     {name = "HeiTang",email = "heitang.me@gmail.com"}

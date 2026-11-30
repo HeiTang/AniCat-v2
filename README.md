@@ -73,14 +73,14 @@
 
 ### 下載桌面 App
 
-到 [GitHub Releases](https://github.com/HeiTang/AniCat-v2/releases/tag/v0.4.0) 下載對應 macOS 或 Windows 的 ZIP，完整解壓縮後開啟 AniCat。
+到 [GitHub Releases](https://github.com/HeiTang/AniCat-v2/releases/tag/v0.5.0) 下載對應 macOS 或 Windows 的 ZIP，完整解壓縮後開啟 AniCat。
 
 ### 安裝命令列版
 
 準備 Git 與 [uv](https://docs.astral.sh/uv/getting-started/installation/)，在終端機執行：
 
 ```bash
-uv tool install "git+https://github.com/HeiTang/AniCat-v2.git@v0.4.0"
+uv tool install "git+https://github.com/HeiTang/AniCat-v2.git@v0.5.0"
 anicat --help
 ```
 
