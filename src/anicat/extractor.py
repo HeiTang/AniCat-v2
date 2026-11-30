@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 from typing import Any, Protocol
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup, FeatureNotFound
@@ -339,7 +339,8 @@ class Anime1HlsExtractor:
         from .hls import parse_hls_episode
 
         url = canonicalize_anime1_one_url(url)
-        stream_url, title = parse_hls_episode(self.client.get_page(url), url, self.client.get_page)
+        html = self.client.get_page(urldefrag(url).url)
+        stream_url, title = parse_hls_episode(html, url, self.client.get_page)
         return Episode(page_url=url, title=title, stream_url=stream_url, stream_type="hls")
 
 

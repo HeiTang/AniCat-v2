@@ -36,11 +36,13 @@ def parse_hls_episode(html: str, page_url: str, fetch_page: PageFetcher) -> tupl
     players = [iframe.get("src") for iframe in soup.select("iframe[src]")]
     kind = source_kind(page_url)
     page = urlparse(page_url)
-    if kind == "anime1_in" and page.fragment == "other":
-        alternatives = soup.select("button.play-select[url]")
-        if len(alternatives) < 2:
+    if kind in {"anime1_in", "anime1_one"} and page.fragment == "other":
+        selector = "button.play-select" if kind == "anime1_one" else "button.play-select[url]"
+        alternatives = soup.select(selector)
+        if len(alternatives) >= 2:
+            players = [alternatives[1].get("url")]
+        elif kind == "anime1_in":
             raise ParseError("requested alternate player is missing from the episode page")
-        players = [alternatives[1].get("url")]
 
     for src in players:
         if not isinstance(src, str):
@@ -94,6 +96,7 @@ def collect_hls_episode_urls(fetch_page: PageFetcher, url: str) -> list[str]:
             href = anchor.get("href")
             if not isinstance(href, str):
                 continue
+            # Season bookmarks identify episodes, even if they carry a player selector.
             candidate = urljoin(current, href).split("#", 1)[0]
             target = urlparse(candidate)
             if (

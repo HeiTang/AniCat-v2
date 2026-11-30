@@ -139,14 +139,15 @@ def source_kind(url: str) -> SourceKind | None:
 
 
 def canonicalize_anime1_one_url(url: str) -> str:
-    """Normalize anime1.one page variants for fetching and deduplication."""
+    """Normalize anime1.one page variants while preserving episode player selection."""
     if source_kind(url) != "anime1_one":
         return url
     parsed = urlparse(url)
     path = parsed.path.rstrip("/")
     if is_season_url(url) and "/page/" not in path:
         path += "/"
-    return f"https://anime1.one{path}"
+    fragment = "#other" if parsed.fragment == "other" and is_episode_url(url) else ""
+    return f"https://anime1.one{path}{fragment}"
 
 
 def ensure_supported_url(url: str) -> None:

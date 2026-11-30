@@ -8,7 +8,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
-from urllib.parse import urljoin
+from urllib.parse import urldefrag, urljoin
 
 import requests
 
@@ -53,7 +53,7 @@ def _fetch_playlist(url: str, episode: Episode, timeout: float) -> str:
     try:
         response = requests.get(
             url,
-            headers={"Referer": episode.page_url},
+            headers={"Referer": urldefrag(episode.page_url).url},
             cookies=dict(episode.cookies),
             timeout=(timeout, timeout),
         )
@@ -488,6 +488,7 @@ def download_hls_episode(
         raise ValueError("retries must be greater than or equal to 0")
     if any(character in episode.page_url for character in "\r\n"):
         raise DownloadError("invalid episode Referer")
+    referer = urldefrag(episode.page_url).url
 
     def stage(value: DownloadStage) -> None:
         if on_stage:
@@ -518,7 +519,7 @@ def download_hls_episode(
             batch = download_segments(
                 manifest.segments,
                 Path(work) / "segments",
-                headers={"Referer": episode.page_url},
+                headers={"Referer": referer},
                 cookies=episode.cookies,
                 timeout=timeout,
                 retries=retries,
@@ -555,7 +556,7 @@ def download_hls_episode(
                 )
             else:
                 result, detail, recoverable = _run_ffmpeg(
-                    _remux_command(executable, input_playlist, temporary, episode.page_url, timeout)
+                    _remux_command(executable, input_playlist, temporary, referer, timeout)
                 )
                 error, duration = _remux_error(
                     result,
