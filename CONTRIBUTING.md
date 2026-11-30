@@ -122,6 +122,15 @@ AniCat-v2 是一個 CLI 下載工具，不是一次性的腳本集合。任何�
    - 新增 options 時要補 validation tests。
    - 若要加入真實 HTML fixture，只保留 parser 必要 DOM 片段，不提交整頁 response、cookie、短期 token 或下載影片。
 
+## 手動執行 CI/CD
+
+在 GitHub Actions 可手動執行 `CI` 檢查分支，也可在 `main` 手動執行 `GitHub Pages` 更新官網與來源標籤。 手動部署前先確認該版本的 CI 已通過。
+
+```bash
+gh workflow run ci.yml --ref main
+gh workflow run pages.yml --ref main
+```
+
 ## 來源狀態排程
 
 `GitHub Pages` workflow 每天台灣時間 06:15 在 `main` 檢查來源首頁，發布 README 會顯示的狀態標籤。README 表格下方的檢查時間會隨成功發布更新，可到 Actions 查看各站 HTTP 結果。
