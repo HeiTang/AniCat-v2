@@ -1,19 +1,24 @@
+import subprocess
 import unittest
 from contextlib import redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 import requests
 
-from anicat.cli import EXIT_FAILURE, main
+from anicat.cli import EXIT_FAILURE, EXIT_OK, main
 from anicat.client import Anime1Client
-from anicat.errors import AniCatError, FetchError, ParseError
+from anicat.constants import DEFAULT_MAX_FILENAME_STEM_LENGTH
+from anicat.errors import AniCatError, DownloadError, FetchError, ParseError
 from anicat.gui import GuiEvent, run_download
 from anicat.hls import parse_hls_episode
-from anicat.models import DownloadResult
+from anicat.hls_downloader import HlsManifest, download_hls_episode
+from anicat.hls_segments import SegmentSpec
+from anicat.models import DownloadResult, Episode
 from anicat.options import DownloadOptions
 from anicat.service import AniCatService
 from anicat.urls import ensure_supported_url, is_episode_url, is_season_url
@@ -235,3 +240,122 @@ class Anime1OneTests(unittest.TestCase):
                 self.assertEqual(list(Path(output).iterdir()), [])
                 self.assertEqual(get_playlist.call_args.args, (used_playlist,))
                 self.assertEqual(get_playlist.call_args.kwargs["headers"], {"Referer": EPISODE})
+
+
+class Anime1OneOutputTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.output = Path(directory)
+        self.default_path = self.output / "動畫 [02].mp4"
+        self.alternate_path = self.output / "動畫 [02] [other].mp4"
+        self.pages = {
+            EPISODE: EPISODE_HTML + DEFAULT_BUTTON + ALTERNATE_BUTTON,
+            PLAYER: PLAYER_HTML,
+            ALTERNATE_PLAYER: f'<video><source src="{ALTERNATE_PLAYLIST}"></video>',
+        }
+        self.enterContext(
+            patch.object(Anime1Client, "get_page", side_effect=self.pages.__getitem__)
+        )
+        self.enterContext(patch("anicat.gui.find_ffmpeg", return_value="ffmpeg"))
+        self.enterContext(patch("anicat.hls_downloader.find_ffmpeg", return_value="ffmpeg"))
+        self.preflight = self.enterContext(
+            patch("anicat.hls_downloader._validate_hls_sources", return_value=None)
+        )
+        self.enterContext(patch("anicat.hls_downloader._validate_output"))
+        self.enterContext(patch("anicat.hls_downloader._run_ffmpeg", self.remux))
+
+    def remux(self, command):
+        self.assertEqual(command[command.index("-referer") + 1], EPISODE)
+        playlist = command[command.index("-i") + 1]
+        payload = {PLAYLIST: b"default bytes", ALTERNATE_PLAYLIST: b"alternate bytes"}[playlist]
+        Path(command[-1]).write_bytes(payload)
+        return subprocess.CompletedProcess(command, 0), "", ()
+
+    def run_cli(self, *args):
+        with redirect_stdout(StringIO()):
+            return main(
+                [
+                    "--no-progress",
+                    "--concurrency",
+                    "1",
+                    "--retries",
+                    "1",
+                    "-o",
+                    str(self.output),
+                    *args,
+                ]
+            )
+
+    def test_cli_sequential_download_skip_and_alternate_retry_with_fallback(self):
+        self.assertEqual(self.run_cli(EPISODE), EXIT_OK)
+        self.assertEqual(self.run_cli(f"{EPISODE}#other"), EXIT_OK)
+        self.assertEqual(self.default_path.read_bytes(), b"default bytes")
+        self.assertEqual(self.alternate_path.read_bytes(), b"alternate bytes")
+
+        self.preflight.reset_mock()
+        self.assertEqual(self.run_cli(EPISODE, f"{EPISODE}#other"), EXIT_OK)
+        self.preflight.assert_not_called()
+
+        # Retrying an explicit #other still targets its own file if the site falls back.
+        self.pages[EPISODE] = EPISODE_HTML
+        self.default_path.write_bytes(b"keep this default")
+        attempts = []
+
+        def retry(command):
+            self.assertEqual(self.alternate_path.read_bytes(), b"alternate bytes")
+            attempts.append(command)
+            if len(attempts) == 1:
+                return subprocess.CompletedProcess(command, 1), "", ()
+            return self.remux(command)
+
+        with patch("anicat.hls_downloader._run_ffmpeg", side_effect=retry):
+            self.assertEqual(self.run_cli("--overwrite", f"{EPISODE}#other"), EXIT_OK)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(self.default_path.read_bytes(), b"keep this default")
+        self.assertEqual(self.alternate_path.read_bytes(), b"default bytes")
+        self.assertEqual(set(self.output.iterdir()), {self.default_path, self.alternate_path})
+
+    def test_gui_concurrent_downloads_preserve_both_streams(self):
+        barrier = Barrier(2, timeout=5)
+
+        def remux_together(command):
+            barrier.wait()
+            return self.remux(command)
+
+        events: Queue[GuiEvent | None] = Queue()
+        with patch("anicat.hls_downloader._run_ffmpeg", side_effect=remux_together):
+            run_download([EPISODE, f"{EPISODE}/?share=1#other"], self.output, events)
+
+        completed = {}
+        while (event := events.get_nowait()) is not None:
+            if event.kind == "item" and event.state == "done":
+                completed[event.url] = event.detail
+        self.assertEqual(
+            completed,
+            {EPISODE: str(self.default_path), f"{EPISODE}#other": str(self.alternate_path)},
+        )
+        self.assertEqual(self.default_path.read_bytes(), b"default bytes")
+        self.assertEqual(self.alternate_path.read_bytes(), b"alternate bytes")
+
+    def test_alternate_filename_stays_distinct_at_truncation_boundary(self):
+        prefix = "a" * (DEFAULT_MAX_FILENAME_STEM_LENGTH - len(" [other]"))
+        self.pages[EPISODE] = self.pages[EPISODE].replace("動畫 [02]", prefix + " [OTHER] more")
+        self.assertEqual(self.run_cli(EPISODE, f"{EPISODE}#other"), EXIT_OK)
+        self.assertEqual((self.output / f"{prefix} [OTHER].mp4").read_bytes(), b"default bytes")
+        self.assertEqual(
+            (self.output / f"{prefix[:-1]} [other].mp4").read_bytes(), b"alternate bytes"
+        )
+
+    def test_segment_requests_use_episode_referer_without_fragment(self):
+        segments = (SegmentSpec("https://cdn.example/first.ts", 1),)
+        self.preflight.return_value = HlsManifest(PLAYLIST, len(segments), 1, segments)
+        episode = Episode(f"{EPISODE}#other", "動畫 [02]", PLAYLIST, stream_type="hls")
+        with (
+            patch(
+                "anicat.hls_downloader.download_segments", side_effect=DownloadError("segment")
+            ) as fetch_segments,
+            self.assertRaisesRegex(DownloadError, "segment"),
+        ):
+            download_hls_episode(episode, self.output)
+        fetch_segments.assert_called_once()
+        self.assertEqual(fetch_segments.call_args.kwargs["headers"], {"Referer": EPISODE})

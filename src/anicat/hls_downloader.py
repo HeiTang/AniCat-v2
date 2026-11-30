@@ -12,6 +12,7 @@ from urllib.parse import urldefrag, urljoin
 
 import requests
 
+from .constants import DEFAULT_MAX_FILENAME_STEM_LENGTH
 from .downloader import ProgressCallback, target_path
 from .errors import DownloadError
 from .ffmpeg import FFMPEG_CREATION_FLAGS, find_ffmpeg
@@ -30,6 +31,7 @@ from .models import (
     DownloadStageCallback,
     Episode,
 )
+from .urls import source_kind
 
 _MAX_MASTER_VARIANT_DEPTH = 3
 _HLS_DURATION_TOLERANCE = 0.25
@@ -471,7 +473,15 @@ def download_hls_episode(
 ) -> DownloadResult:
     """Remux a playlist to MP4 with bounded full-session retries."""
 
+    referer, fragment = urldefrag(episode.page_url)
     path = target_path(output_dir, episode.title)
+    if fragment == "other" and source_kind(referer) == "anime1_one":
+        suffix = " [other]"
+        stem = path.stem[: DEFAULT_MAX_FILENAME_STEM_LENGTH - len(suffix)].rstrip(" .")
+        if (stem + suffix).casefold() == path.stem.casefold():
+            # The title can already contain the marker at the truncation boundary.
+            stem = stem[:-1].rstrip(" .")
+        path = path.with_stem(stem + suffix)
     if path.exists() and not overwrite:
         size = path.stat().st_size
         return DownloadResult(episode, path, "skipped", size, size)
@@ -488,7 +498,6 @@ def download_hls_episode(
         raise ValueError("retries must be greater than or equal to 0")
     if any(character in episode.page_url for character in "\r\n"):
         raise DownloadError("invalid episode Referer")
-    referer = urldefrag(episode.page_url).url
 
     def stage(value: DownloadStage) -> None:
         if on_stage:

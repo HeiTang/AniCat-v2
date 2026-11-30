@@ -103,7 +103,7 @@ anicat search [<關鍵字>]
 | `anime1.pw` | `https://anime1.pw/349` | `https://anime1.pw/?cat=60`、`https://anime1.pw/<slug>` |
 | `anime1.me`（目前不可用） | `https://anime1.me/15651` | `https://anime1.me/?cat=1935`、`https://anime1.me/category/<slug>` |
 
-`anime1.one` 的單集網址可加 `#other` 選分流 2。頁面沒有分流 2 時沿用預設播放器。若要分開保留兩個分流，請分別下載到不同資料夾。
+`anime1.one` 的單集網址可加 `#other` 選分流 2。即使頁面沒有分流 2 而回退到預設播放器，檔名也會以 ` [other].mp4` 結尾。兩個版本可存在同一個資料夾。
 
 - 多 URL 批次下載：
 
