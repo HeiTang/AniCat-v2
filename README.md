@@ -22,6 +22,12 @@
     </thead>
     <tbody>
       <tr>
+        <td align="center" valign="middle"><code>anime1.one</code></td>
+        <td align="center" valign="middle"><img align="absmiddle" src="https://heitang.github.io/AniCat-v2/status/anime1.one.svg" alt="anime1.one 連線狀態"></td>
+        <td align="center" valign="middle">單集、整季</td>
+        <td align="center" valign="middle">—</td>
+      </tr>
+      <tr>
         <td align="center" valign="middle"><code>anime1.cc</code></td>
         <td align="center" valign="middle"><img align="absmiddle" src="https://heitang.github.io/AniCat-v2/status/anime1.cc.svg" alt="anime1.cc 連線狀態"></td>
         <td align="center" valign="middle">單集、整季</td>
@@ -91,10 +97,13 @@ anicat search [<關鍵字>]
 
 | 來源 | 單集下載 | 整季下載 |
 |---|---|---|
+| `anime1.one` | `https://anime1.one/202624348-10008000` | `https://anime1.one/202624348/` |
 | `anime1.cc` | `https://anime1.cc/663170897-01-0169` | `https://anime1.cc/663170897/` |
 | `anime1.in` | `https://anime1.in/2023-xian-ni-10142000` | `https://anime1.in/2023-xian-ni/` |
 | `anime1.pw` | `https://anime1.pw/349` | `https://anime1.pw/?cat=60`、`https://anime1.pw/<slug>` |
 | `anime1.me`（目前不可用） | `https://anime1.me/15651` | `https://anime1.me/?cat=1935`、`https://anime1.me/category/<slug>` |
+
+`anime1.one` 的單集網址可加 `#other` 選分流 2，檔名以 ` [other].mp4` 結尾。頁面沒有分流 2 時會回退到預設播放器，檔名以 ` [other fallback].mp4` 結尾。
 
 - 多 URL 批次下載：
 

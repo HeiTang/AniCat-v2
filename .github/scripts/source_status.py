@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from xml.sax.saxutils import escape
 
-SOURCES = ("anime1.cc", "anime1.in", "anime1.pw")
+SOURCES = ("anime1.one", "anime1.cc", "anime1.in", "anime1.pw")
 TAIPEI = timezone(timedelta(hours=8))
 GREEN = "#237142"
 RED = "#a62626"

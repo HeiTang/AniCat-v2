@@ -1,6 +1,7 @@
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,6 +56,8 @@ class HlsDownloaderTests(unittest.TestCase):
     def test_existing_output_skips_without_ffmpeg(self, run):
         (self.output / "show.mp4").write_bytes(b"old")
         self.assertEqual(download_hls_episode(self.episode, self.output).status, "skipped")
+        anime1_in = replace(self.episode, page_url="https://anime1.in/show-10001000#other")
+        self.assertEqual(download_hls_episode(anime1_in, self.output).status, "skipped")
         run.assert_not_called()
 
     @patch("anicat.hls_downloader.find_ffmpeg", return_value="/bin/ffmpeg")

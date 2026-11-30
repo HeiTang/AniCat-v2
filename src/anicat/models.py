@@ -54,6 +54,7 @@ class Episode:
     stream_url: str
     cookies: Mapping[str, str] = field(default_factory=dict)
     stream_type: Literal["direct", "hls"] = "direct"
+    output_suffix: str = ""
 
 
 @dataclass(frozen=True)
