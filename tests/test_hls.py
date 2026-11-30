@@ -15,7 +15,7 @@ class HlsParserTests(unittest.TestCase):
             "https://anime1.cc/681899930-01-0142",
             fetch,
         )
-        self.assertEqual(result, ("https://cdn.example/index.m3u8?token=a&e=1", "動畫 142"))
+        self.assertEqual(result, ("https://cdn.example/index.m3u8?token=a&e=1", "動畫 142", ""))
         fetch.assert_not_called()
 
     def test_in_fetches_player_and_resolves_relative_source(self):
@@ -25,7 +25,7 @@ class HlsParserTests(unittest.TestCase):
             "https://anime1.in/2023-xian-ni-10142000",
             fetch,
         )
-        self.assertEqual(result, ("https://anime1.in/media/index.m3u8", "動畫"))
+        self.assertEqual(result, ("https://anime1.in/media/index.m3u8", "動畫", ""))
         fetch.assert_called_once_with("https://anime1.in/_player_x_/1182776")
 
     def test_external_iframe_is_not_fetched(self):
@@ -46,8 +46,11 @@ class HlsParserTests(unittest.TestCase):
             '<button class="play-select" url="/_player_x_/1">分流1</button>'
             '<button class="play-select" url="/_player_x_/2">分流2</button>'
         )
-        playlist, _title = parse_hls_episode(html, "https://anime1.in/show-10001000#other", fetch)
+        playlist, _title, suffix = parse_hls_episode(
+            html, "https://anime1.in/show-10001000#other", fetch
+        )
         self.assertEqual(playlist, "https://anime1.in/alternate/index.m3u8")
+        self.assertEqual(suffix, "")
         fetch.assert_called_once_with("https://anime1.in/_player_x_/2")
 
     def test_alternate_stream_never_fetches_external_or_missing_player(self):

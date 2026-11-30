@@ -18,6 +18,7 @@ from .constants import (
 )
 from .errors import FetchError
 from .models import VideoStreamResponse
+from .urls import source_kind
 
 DEFAULT_HEADERS = {
     "Accept": "*/*",
@@ -81,6 +82,12 @@ class Anime1Client:
     def get_page(self, url: str) -> str:
         """Fetch an Anime1 HTML page using a normal browser-style GET method."""
 
+        if source_kind(url) == "anime1_one":
+            # The extractor uses canonical paths and trusts HTML only from this origin.
+            with self.request("GET", url, allow_redirects=False) as response:
+                if response.is_redirect:
+                    raise FetchError(f"unexpected redirect fetching Anime1 page: {url}")
+                return response.text
         return self.request("GET", url).text
 
     def post_api(self, data_apireq: str) -> requests.Response:
