@@ -55,6 +55,7 @@ jobs:
         id: source-check
         if: steps.uv.outcome == 'success' && steps.python.outcome == 'success'
         continue-on-error: true
+        # CDN connect budget: 8 IPs × 30 seconds × 2 attempts + 30-second retry delay.
         timeout-minutes: 10
         run: |
           uv sync --locked --no-dev

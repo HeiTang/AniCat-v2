@@ -30,12 +30,6 @@ class Status(StrEnum):
     RETIRED = "停運"
 
 
-class SitePageError(Exception):
-    def __init__(self, detail: str) -> None:
-        super().__init__()
-        self.detail = detail
-
-
 COLORS = {
     Status.HEALTHY: "#237142",
     Status.PARSE_FAILED: "#925000",
@@ -83,19 +77,21 @@ def on_source(url: str, host: str) -> bool:
 
 def site_page(client: Anime1Client, url: str, host: str) -> tuple[str, str]:
     """Fetch source HTML, following at most one HTTPS redirect within the site."""
+    from anicat.errors import FetchError
+
     for _ in range(2):
         if not on_source(url, host):
-            raise SitePageError("跨站轉址")
+            raise FetchError("跨站轉址")
         with client.request("GET", url, allow_redirects=False) as response:
             if response.headers.get("cf-mitigated") == "challenge":
-                raise SitePageError("Cloudflare 驗證")
+                raise FetchError("Cloudflare 驗證")
             if response.is_redirect:
                 url = urljoin(url, response.headers["Location"])
                 continue
             if not 200 <= response.status_code < 300:
-                raise SitePageError(f"HTTP {response.status_code}")
+                raise FetchError(f"HTTP {response.status_code}")
             return response.text, url
-    raise SitePageError("轉址次數超出限制")
+    raise FetchError("轉址次數超出限制")
 
 
 def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str | None]:
@@ -124,7 +120,16 @@ def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str 
 def failure_detail(error: Exception) -> str:
     import requests
 
+    from anicat.errors import DownloadError, FetchError, ParseError
+
+    if isinstance(error, (DownloadError, FetchError, ParseError)) and error.__cause__ is None:
+        # Provider errors put potentially signed URLs after the first colon.
+        return str(error).partition(":")[0]
+
     cause = error.__cause__ if error.__cause__ is not None else error
+    if not isinstance(cause, requests.RequestException):
+        return type(cause).__name__
+
     root = cause
     seen = {id(root)}
     while next_error := root.__cause__ or (
@@ -138,9 +143,7 @@ def failure_detail(error: Exception) -> str:
     if root is not cause:
         kind = f"{kind}({type(root).__name__})"
 
-    if isinstance(error, SitePageError):
-        return f"{error.detail}（{kind}）"
-    if isinstance(cause, requests.RequestException) and cause.response is not None:
+    if cause.response is not None:
         with cause.response as response:
             if response.headers.get("cf-mitigated") == "challenge":
                 return f"Cloudflare 驗證（{kind}）"

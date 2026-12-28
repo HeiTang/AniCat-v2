@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 import requests
 
+from anicat.errors import DownloadError, FetchError, ParseError
+
 SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/source_status.py"
 STATUS_SCRIPT = runpy.run_path(str(SCRIPT))
 STATUS = STATUS_SCRIPT["Status"]
@@ -62,6 +64,18 @@ class SourceStatusTests(unittest.TestCase):
         self.assertEqual(status, STATUS.UNREACHABLE)
         self.assertEqual(detail, "ConnectionError(ConnectionResetError)")
 
+    def test_anicat_failure_reports_reason_without_signed_url(self):
+        failure_detail = STATUS_SCRIPT["failure_detail"]
+        signed_url = "https://cdn.example/variant.m3u8?token=private"
+        cases = (
+            (DownloadError, "HLS playlist is not complete"),
+            (FetchError, "unexpected redirect fetching Anime1 page"),
+            (ParseError, "unsupported Anime1 URL"),
+        )
+        for error_type, reason in cases:
+            with self.subTest(error_type=error_type):
+                self.assertEqual(failure_detail(error_type(f"{reason}: {signed_url}")), reason)
+
     def test_follows_master_and_validates_final_media_without_requesting_segments(self):
         home = response('<a href="/123-1-2">最新一集</a>')
         episode = response(
@@ -73,7 +87,7 @@ class SourceStatusTests(unittest.TestCase):
             (
                 response(MEDIA.removesuffix("#EXT-X-ENDLIST\n")),
                 STATUS.PARSE_FAILED,
-                "DownloadError",
+                "HLS playlist is not complete",
             ),
             (response(MEDIA), STATUS.HEALTHY, "HLS 媒體播放清單已驗證（1 段）"),
         )
@@ -109,7 +123,7 @@ class SourceStatusTests(unittest.TestCase):
         with patch("requests.Session.request", side_effect=responses) as request:
             status, detail = PROBE("anime1.one")
         self.assertEqual(status, STATUS.PARSE_FAILED)
-        self.assertEqual(detail, "解析播放器：FetchError")
+        self.assertEqual(detail, "解析播放器：unexpected redirect fetching Anime1 page")
         self.assertEqual(request.call_count, 2)
         self.assertFalse(request.call_args.kwargs["allow_redirects"])
 
