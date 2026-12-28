@@ -49,6 +49,26 @@ class ExtractorTests(unittest.TestCase):
         self.assertEqual(page.episode_urls, ["/1", "https://anime1.me/2"])
         self.assertEqual(page.next_url, "/page/2")
 
+    def test_anime1_me_quarter_follows_pagination(self):
+        first = "https://anime1.me/category/2026年夏季"
+        second = f"{first}/page/2/"
+        client = DirectPageClient(
+            {
+                first: """
+                <h2 class="entry-title"><a rel="bookmark" href="/101">Episode 2</a></h2>
+                <div class="nav-previous"><a href="/category/2026年夏季/page/2/">下一頁</a></div>
+                """,
+                second: '<h2 class="entry-title"><a rel="bookmark" href="/100">Episode 1</a></h2>',
+            }
+        )
+
+        self.assertEqual(
+            Anime1Extractor(client).season_episode_urls(first),
+            ["https://anime1.me/101", "https://anime1.me/100"],
+        )
+        self.assertEqual(client.post_calls, [first, second])
+        self.assertEqual(client.get_calls, [])
+
     def test_parse_episode_page_extracts_api_request_and_title(self):
         data_apireq, title = parse_episode_page(
             """

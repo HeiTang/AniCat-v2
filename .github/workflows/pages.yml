@@ -7,14 +7,12 @@ on:
       - "website/**"
       - ".github/workflows/pages.yml"
       - ".github/scripts/source_status.py"
+      - ".github/scripts/source_alert.py"
   schedule:
     - cron: "15 22 * * *" # 06:15 in Taiwan
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: pages
@@ -25,6 +23,11 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      source-health: ${{ steps.source-check.outputs.health }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -34,8 +37,25 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v6
 
-      - name: Check source websites
-        run: python3 .github/scripts/source_status.py website/status
+      - name: Install uv
+        id: uv
+        continue-on-error: true
+        uses: astral-sh/setup-uv@v5.4.2
+
+      - name: Set up Python
+        id: python
+        continue-on-error: true
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check source functionality
+        id: source-check
+        if: steps.uv.outcome == 'success' && steps.python.outcome == 'success'
+        continue-on-error: true
+        run: |
+          uv sync --locked
+          uv run --locked --no-sync python .github/scripts/source_status.py website/status
 
       - name: Upload website
         uses: actions/upload-pages-artifact@v5
@@ -46,6 +66,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -53,3 +76,36 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  notify:
+    needs: build
+    if: needs.build.outputs.source-health != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Restore previous source health
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/anicat-source-health.json
+          key: anicat-source-health-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: anicat-source-health-v1-
+
+      - name: Update source incident issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANICAT_SOURCE_HEALTH: ${{ needs.build.outputs.source-health }}
+        run: python3 .github/scripts/source_alert.py "$RUNNER_TEMP/anicat-source-health.json"
+
+      - name: Save source health
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/anicat-source-health.json
+          key: anicat-source-health-v1-${{ github.run_id }}-${{ github.run_attempt }}
