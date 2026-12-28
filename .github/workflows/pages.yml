@@ -7,14 +7,14 @@ on:
       - "website/**"
       - ".github/workflows/pages.yml"
       - ".github/scripts/source_status.py"
+      - ".github/scripts/source_alert.py"
+      - "src/anicat/**"
+      - "uv.lock"
   schedule:
     - cron: "15 22 * * *" # 06:15 in Taiwan
   workflow_dispatch:
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: pages
@@ -24,7 +24,12 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      source-health: ${{ steps.source-check.outcome == 'success' && steps.source-check.outputs.health || '' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -34,8 +39,31 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v6
 
-      - name: Check source websites
-        run: python3 .github/scripts/source_status.py website/status
+      - name: Install uv
+        id: uv
+        continue-on-error: true
+        uses: astral-sh/setup-uv@v5.4.2
+
+      - name: Set up Python
+        id: python
+        continue-on-error: true
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Check source functionality
+        id: source-check
+        if: steps.uv.outcome == 'success' && steps.python.outcome == 'success'
+        continue-on-error: true
+        # CDN connect budget: 8 IPs × 30 seconds × 2 attempts + 30-second retry delay.
+        timeout-minutes: 10
+        run: |
+          uv sync --locked --no-dev
+          uv run --locked --no-dev --no-sync python .github/scripts/source_status.py website/status
+
+      - name: Write fallback status badges
+        if: steps.source-check.outcome != 'success'
+        run: python3 -I -S .github/scripts/source_status.py --fallback website/status
 
       - name: Upload website
         uses: actions/upload-pages-artifact@v5
@@ -46,6 +74,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -53,3 +84,22 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
+
+  notify:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Update source incident issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANICAT_SOURCE_HEALTH: ${{ needs.build.outputs.source-health }}
+        run: python3 .github/scripts/source_alert.py

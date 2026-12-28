@@ -145,29 +145,29 @@
               </tr>
             </thead>
             <tbody>
-              <tr>
+              <tr data-source-check="hls">
                 <th scope="row">anime1.one</th>
-                <td><img class="source-badge" src="status/anime1.one.svg" alt="anime1.one 首頁連線狀態" width="52" height="20" /></td>
+                <td><img class="source-badge" src="status/anime1.one.svg" alt="anime1.one 功能檢查狀態" width="68" height="20" /></td>
                 <td>單集、整季 · HLS 轉 MP4 · 中斷後整集重試 · 單集支援 <code>#other</code> 選分流 2</td>
               </tr>
-              <tr>
+              <tr data-source-check="hls">
                 <th scope="row">anime1.cc</th>
-                <td><img class="source-badge" src="status/anime1.cc.svg" alt="anime1.cc 首頁連線狀態" width="52" height="20" /></td>
+                <td><img class="source-badge" src="status/anime1.cc.svg" alt="anime1.cc 功能檢查狀態" width="68" height="20" /></td>
                 <td>單集、整季 · HLS 轉 MP4 · 中斷後整集重試</td>
               </tr>
-              <tr>
+              <tr data-source-check="hls">
                 <th scope="row">anime1.in</th>
-                <td><img class="source-badge" src="status/anime1.in.svg" alt="anime1.in 首頁連線狀態" width="52" height="20" /></td>
+                <td><img class="source-badge" src="status/anime1.in.svg" alt="anime1.in 功能檢查狀態" width="68" height="20" /></td>
                 <td>單集、整季 · HLS 轉 MP4 · 支援分流選擇</td>
               </tr>
-              <tr>
+              <tr data-source-check="unavailable">
                 <th scope="row">anime1.pw</th>
-                <td><img class="source-badge" src="status/anime1.pw.svg" alt="anime1.pw 首頁連線狀態" width="52" height="20" /></td>
-                <td>單集、整季 · 直接下載 MP4 · 中斷可續傳</td>
+                <td><img class="source-badge" src="status/anime1.pw.svg" alt="異常" width="68" height="20" /></td>
+                <td>目前轉往其他站，原本的直連 MP4 無法使用</td>
               </tr>
-              <tr>
+              <tr data-source-check="retired">
                 <th scope="row">anime1.me</th>
-                <td><img class="source-badge" src="status/anime1.me.svg" alt="停運" width="52" height="20" /></td>
+                <td><img class="source-badge" src="status/anime1.me.svg" alt="停運" width="68" height="20" /></td>
                 <td>
                   2026/11/27 22:04（台灣時間）
                   <a href="https://discord.com/channels/313613999029747712/314761296618717194/1575874872448516179">停運公告</a>
@@ -178,7 +178,7 @@
         </div>
         <p class="source-checked-at">
           <a href="https://github.com/HeiTang/AniCat-v2/actions/workflows/pages.yml">
-            <img src="status/checked-at.svg" alt="最近一次首頁連線檢查，查看執行紀錄" width="226" height="20" />
+            <img src="status/checked-at.svg" alt="最近一次來源功能檢查的實際時間，查看執行紀錄" width="226" height="20" />
           </a>
         </p>
       </section>

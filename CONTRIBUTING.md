@@ -20,7 +20,7 @@ AniCat-v2 是一個 CLI 下載工具，不是一次性的腳本集合。任何�
 │   ├── errors.py               # domain-specific exceptions
 │   ├── logging_config.py       # logging level 與 handler 設定
 │   └── py.typed                # PEP 561 typed package marker
-├── tests/                      # 單元測試與 opt-in integration smoke test
+├── tests/                      # 離線單元測試
 ├── .github/workflows/ci.yml    # CI quality gate
 ├── .pre-commit-config.yaml     # Pre-commit Hooks
 ├── pyproject.toml
@@ -97,7 +97,7 @@ AniCat-v2 是一個 CLI 下載工具，不是一次性的腳本集合。任何�
 - README 支援來源表格
 - CHANGELOG
 
-真實網站測試必須是 opt-in smoke test，不進預設 CI。
+真實來源的功能檢查由 GitHub Pages 排程處理，開發時也可手動執行。預設 CI 的單元測試使用離線資料。
 
 ## 測試策略
 
@@ -107,11 +107,10 @@ AniCat-v2 是一個 CLI 下載工具，不是一次性的腳本集合。任何�
    uv run python -m unittest
    ```
 
-- 真實 Anime1 smoke test 只在手動指定 env var 時執行：
+- 手動檢查真實來源，並把狀態標籤寫入暫存目錄：
 
    ```bash
-   ANICAT_RUN_INTEGRATION=1 uv run python -m unittest tests.test_integration_smoke
-   ANICAT_RUN_PW_INTEGRATION=1 uv run python -m unittest tests.test_integration_smoke
+   uv run --locked python .github/scripts/source_status.py "$(mktemp -d)"
    ```
 
 - 測試要求：
@@ -133,7 +132,11 @@ gh workflow run pages.yml --ref main
 
 ## 來源狀態排程
 
-`GitHub Pages` workflow 每天台灣時間 06:15 在 `main` 檢查來源首頁，發布 README 會顯示的狀態標籤。README 表格下方的檢查時間會隨成功發布更新，可到 Actions 查看各站 HTTP 結果。
+`GitHub Pages` workflow 每天台灣時間 06:15 排程。官網與 README 的標籤顯示實際檢查時間。檢查由官網來源表格的 `data-source-check` 設定，從各 HLS 來源首頁或作品清單挑一集，走 AniCat 的單集解析和下載前檢查，驗證最終媒體播放清單。清單通過驗證顯示正常，首頁可用但選集、播放器或播放清單失敗顯示解析失敗，首頁無法使用則顯示無法連線。`.pw` 維持異常，`.me` 維持停運。
+
+有 HLS 來源異常時，通知 job 會開「AniCat 來源功能異常」issue，或在 `github-actions[bot]` 已建立的同名未關閉 issue 留言更新。全部監測來源恢復時留言並關閉。若檢查步驟本身失敗，網站仍會部署，官網與 README 顯示「檢查失敗」及當次時間，通知 job 則會標記失敗。
+
+來源永久停運時，將 `website/index.html` 對應列的 `data-source-check` 改成 `retired`，停止檢查該來源，也會從 issue 留言的檢查結果中移除。
 
 GitHub 可能延後或略過排程，也會在公開 repo 超過 60 天沒有活動後自動停用排程。若標籤超過兩天未更新，先檢查 workflow 是否仍啟用與最近的部署結果。需要時執行 `gh workflow enable pages.yml`，再用 `gh workflow run pages.yml --ref main` 手動更新。 [GitHub 排程說明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
@@ -199,7 +202,7 @@ RC / release 前確認：
    uv build
    ```
 
-5. 需要時跑 opt-in smoke test。
+5. 需要時手動執行來源功能檢查。
 6. Commit release prep。
 7. 建立 tag，例如：
 
@@ -228,4 +231,4 @@ RC / release 前確認：
 - 不繞過站方驗證或存取控制。
 - 不提交可重放的私密 token / cookie。
 - 不把 HLS playlist token 寫進 repo。
-- 對外部網站的測試必須 opt-in，避免 CI 依賴第三方服務。
+- 對外部來源的請求集中在 Pages 的來源檢查，預設 CI 使用離線測試。
