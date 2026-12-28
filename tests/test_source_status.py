@@ -1,5 +1,8 @@
 import json
+import re
 import runpy
+import subprocess
+import sys
 import unittest
 from io import StringIO
 from pathlib import Path
@@ -13,14 +16,16 @@ STATUS_SCRIPT = runpy.run_path(str(SCRIPT))
 STATUS = STATUS_SCRIPT["Status"]
 PROBE = STATUS_SCRIPT["probe"]
 
+MASTER = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8\n"
+MEDIA = "#EXTM3U\n#EXTINF:5.0,\nsegment.ts\n#EXT-X-ENDLIST\n"
 
-def response(html="", *, status=200, headers=None, prefix=b""):
+
+def response(text="", *, status=200, headers=None):
     result = MagicMock(spec=requests.Response)
     result.status_code = status
     result.headers = headers or {}
     result.is_redirect = 300 <= status < 400 and "Location" in result.headers
-    result.text = html
-    result.iter_content.return_value = iter([prefix])
+    result.text = text
     result.__enter__.return_value = result
     if status >= 400:
         result.raise_for_status.side_effect = requests.HTTPError(response=result)
@@ -28,72 +33,94 @@ def response(html="", *, status=200, headers=None, prefix=b""):
 
 
 class SourceStatusTests(unittest.TestCase):
-    def test_three_states_include_homepage_and_playlist_failures(self):
+    def test_homepage_failures_are_unreachable(self):
+        cases = (
+            ([response(headers={"cf-mitigated": "challenge"})], "Cloudflare"),
+            ([response(status=503), response(status=503)], "HTTP 503"),
+            ([requests.ConnectionError(), requests.ConnectionError()], "ConnectionError"),
+            (
+                [response(status=301, headers={"Location": "https://other.example/"})],
+                "跨站轉址",
+            ),
+        )
+        for responses, description in cases:
+            with self.subTest(description=description):
+                with (
+                    patch("requests.Session.request", side_effect=responses) as request,
+                    patch("anicat.client.time.sleep"),
+                ):
+                    status, detail = PROBE("anime1.cc")
+                self.assertEqual(status, STATUS.UNREACHABLE)
+                self.assertIn(description, detail)
+                self.assertEqual(request.call_count, len(responses))
+
+    def test_follows_master_and_validates_final_media_without_requesting_segments(self):
         home = response('<a href="/123-1-2">最新一集</a>')
         episode = response(
             '<h1 class="entry-title">測試</h1>'
             '<iframe src="/_player?url=https://cdn.example/master.m3u8"></iframe>'
         )
         cases = (
-            ([response(headers={"cf-mitigated": "challenge"})], STATUS.UNREACHABLE, "Cloudflare"),
-            ([response(status=503)], STATUS.UNREACHABLE, "HTTP 503"),
-            ([requests.ConnectionError()], STATUS.UNREACHABLE, "ConnectionError"),
-            (
-                [response(status=301, headers={"Location": "https://other.example/"})],
-                STATUS.UNREACHABLE,
-                "跨站轉址",
-            ),
-            ([response("<p>沒有集數</p>")], STATUS.PARSE_FAILED, "找不到單集連結"),
-            ([home, response("<p>沒有播放器</p>")], STATUS.PARSE_FAILED, "解析播放器"),
-            ([home, episode, response(status=404)], STATUS.PARSE_FAILED, "HTTP 404"),
-            (
-                [home, episode, response(prefix=b"<html>Access denied</html>")],
-                STATUS.PARSE_FAILED,
-                "不是 HLS 播放清單",
-            ),
-            (
-                [
-                    home,
-                    episode,
-                    response(prefix=b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8"),
-                ],
-                STATUS.HEALTHY,
-                "HLS HTTP 200",
-            ),
+            (response(status=404), STATUS.PARSE_FAILED, "HTTP 404"),
+            (response(MEDIA.removesuffix("#EXT-X-ENDLIST\n")), STATUS.PARSE_FAILED, "not complete"),
+            (response(MEDIA), STATUS.HEALTHY, "HLS 媒體播放清單已驗證（1 段）"),
         )
-        for responses, expected, description in cases:
+        for variant, expected, description in cases:
             with self.subTest(description=description):
-                with patch("requests.Session.request", side_effect=responses) as request:
+                with patch(
+                    "requests.Session.request",
+                    side_effect=[home, episode, response(MASTER), variant],
+                ) as request:
                     status, detail = PROBE("anime1.cc")
                 self.assertEqual(status, expected)
                 self.assertIn(description, detail)
-                self.assertEqual(request.call_count, len(responses))
-                if len(responses) == 3:
-                    playlist_request = request.call_args
+                self.assertEqual(
+                    [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
+                    [
+                        "https://anime1.cc/",
+                        "https://anime1.cc/123-1-2",
+                        "https://cdn.example/master.m3u8",
+                        "https://cdn.example/variant.m3u8",
+                    ],
+                )
+                for playlist in request.call_args_list[2:]:
                     self.assertEqual(
-                        playlist_request.args, ("GET", "https://cdn.example/master.m3u8")
-                    )
-                    self.assertTrue(playlist_request.kwargs["stream"])
-                    self.assertEqual(
-                        playlist_request.kwargs["headers"]["Referer"], "https://anime1.cc/123-1-2"
+                        playlist.kwargs["headers"], {"Referer": "https://anime1.cc/123-1-2"}
                     )
 
-    def test_check_reads_only_one_listing_episode_player_and_playlist(self):
+    def test_one_uses_production_episode_redirect_policy(self):
         responses = [
+            response('<a href="/203-10000001">新集</a>'),
+            response(status=301, headers={"Location": "/203-10000002"}),
+        ]
+        with patch("requests.Session.request", side_effect=responses) as request:
+            status, detail = PROBE("anime1.one")
+        self.assertEqual(status, STATUS.PARSE_FAILED)
+        self.assertIn("unexpected redirect", detail)
+        self.assertEqual(request.call_count, 2)
+        self.assertFalse(request.call_args.kwargs["allow_redirects"])
+
+    def test_check_retries_transient_failure_and_reads_only_one_listing(self):
+        responses = [
+            requests.ReadTimeout(),
             response(
                 '<a href="https://other.example/203-10000001">外站</a><a href="/203/">作品</a>'
             ),
             response('<a href="/203-10000001#other">新集</a><a href="/203/page/2">下一頁</a>'),
             response('<h1 class="entry-title">新集</h1><iframe src="/_player_x_/203"></iframe>'),
             response('<video><source src="https://cdn.example/media.m3u8"></video>'),
-            response(prefix=b"#EXTM3U\r\n#EXTINF:5.0,\r\nsegment.ts\r\n"),
+            response(MEDIA),
         ]
-        with patch("requests.Session.request", side_effect=responses) as request:
+        with (
+            patch("requests.Session.request", side_effect=responses) as request,
+            patch("anicat.client.time.sleep"),
+        ):
             self.assertEqual(PROBE("anime1.one")[0], STATUS.HEALTHY)
 
         self.assertEqual(
-            [call.args[1] for call in request.call_args_list],
+            [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
             [
+                "https://anime1.one/",
                 "https://anime1.one/",
                 "https://anime1.one/203/",
                 "https://anime1.one/203-10000001",
@@ -114,7 +141,7 @@ class SourceStatusTests(unittest.TestCase):
     def test_failed_checks_still_publish_badges_and_health_output(self):
         main = STATUS_SCRIPT["main"]
         results = {
-            "anime1.one": (STATUS.HEALTHY, "HTTP 200"),
+            "anime1.one": (STATUS.HEALTHY, "HLS 媒體播放清單已驗證"),
             "anime1.cc": (STATUS.PARSE_FAILED, "解析播放器"),
             "anime1.in": (STATUS.UNREACHABLE, "HTTP 503"),
         }
@@ -135,5 +162,28 @@ class SourceStatusTests(unittest.TestCase):
             self.assertIn("anime1.in: 無法連線 (HTTP 503)", stdout.getvalue())
             raw = github_output.read_text(encoding="utf-8").removeprefix("health=")
             self.assertEqual(
-                json.loads(raw), {"anime1.one": True, "anime1.cc": False, "anime1.in": False}
+                json.loads(raw),
+                {
+                    host: {"status": status, "detail": detail}
+                    for host, (status, detail) in results.items()
+                },
+            )
+
+    def test_fallback_overwrites_partial_badges_without_site_packages(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "anime1.cc.svg").write_text("partial previous result", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, "-I", "-S", str(SCRIPT), "--fallback", str(output)], check=True
+            )
+            index = STATUS_SCRIPT["WEBSITE"].read_text(encoding="utf-8")
+            expected = set(re.findall(r'src="status/([^"/]+\.svg)"', index))
+            self.assertEqual({path.name for path in output.glob("*.svg")}, expected)
+            for name in expected - {"checked-at.svg"}:
+                self.assertIn(
+                    "<title>檢查失敗</title>", (output / name).read_text(encoding="utf-8")
+                )
+            self.assertRegex(
+                (output / "checked-at.svg").read_text(encoding="utf-8"),
+                r"<title>檢查失敗 \d{4}-\d{2}-\d{2} \d{2}:\d{2}（台灣）</title>",
             )

@@ -132,16 +132,9 @@ gh workflow run pages.yml --ref main
 
 ## 來源狀態排程
 
-`GitHub Pages` workflow 每天台灣時間 06:15 排程。官網與 README 的標籤顯示實際檢查時間。檢查由官網來源表格的 `data-source-check` 設定，從各 HLS 來源首頁或作品清單挑一集，用 AniCat 解析後檢查播放清單。能讀取 m3u8 顯示正常，首頁可用但選集、播放器或播放清單失敗顯示解析失敗，首頁無法使用則顯示無法連線。`.pw` 維持異常，`.me` 維持停運。
+`GitHub Pages` workflow 每天台灣時間 06:15 排程。官網與 README 的標籤顯示實際檢查時間。檢查由官網來源表格的 `data-source-check` 設定，從各 HLS 來源首頁或作品清單挑一集，走 AniCat 的單集解析和下載前檢查，驗證最終媒體播放清單。清單通過驗證顯示正常，首頁可用但選集、播放器或播放清單失敗顯示解析失敗，首頁無法使用則顯示無法連線。`.pw` 維持異常，`.me` 維持停運。
 
-通知 job 用 GitHub Actions 快取保存上次通知處理成功的狀態。首次執行或快取失效時，以這次檢查建立基準。HLS 來源從正常轉為失敗時建立「AniCat 來源功能異常」issue，已有同名未關閉 issue 時留言更新，全部監測來源恢復時留言並關閉。可用以下指令模擬通知，查看結果：
-
-```bash
-state="$(mktemp)"
-printf '%s\n' '{"anime1.cc":true}' > "$state"
-ANICAT_SOURCE_ALERT_DRY_RUN=1 ANICAT_SOURCE_HEALTH='{"anime1.cc":false}' \
-  python3 .github/scripts/source_alert.py "$state"
-```
+有 HLS 來源異常時，通知 job 會開「AniCat 來源功能異常」issue，或在 `github-actions[bot]` 已建立的同名未關閉 issue 留言更新。全部監測來源恢復時留言並關閉。若檢查步驟本身失敗，網站仍會部署，官網與 README 顯示「檢查失敗」及當次時間，通知 job 則會標記失敗。
 
 GitHub 可能延後或略過排程，也會在公開 repo 超過 60 天沒有活動後自動停用排程。若標籤超過兩天未更新，先檢查 workflow 是否仍啟用與最近的部署結果。需要時執行 `gh workflow enable pages.yml`，再用 `gh workflow run pages.yml --ref main` 手動更新。 [GitHub 排程說明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 

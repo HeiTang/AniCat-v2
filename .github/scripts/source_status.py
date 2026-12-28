@@ -1,4 +1,6 @@
-"""Check whether AniCat can resolve and fetch one HLS playlist per active source."""
+"""Check each active source through AniCat's HLS manifest validation."""
+
+from __future__ import annotations
 
 import json
 import os
@@ -6,17 +8,14 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
+from html.parser import HTMLParser
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
 
-import requests
-
-from anicat.client import Anime1Client
-from anicat.errors import FetchError
-from anicat.extractor import parse_html
-from anicat.hls import parse_hls_episode
-from anicat.urls import canonicalize_anime1_one_url, is_episode_url, is_season_url, source_kind
+if TYPE_CHECKING:
+    from anicat.client import Anime1Client
 
 TAIPEI = timezone(timedelta(hours=8))
 WEBSITE = Path(__file__).resolve().parents[2] / "website/index.html"
@@ -45,6 +44,9 @@ STATIC_RESULTS = {
 
 def read_sources(index: Path) -> dict[str, str]:
     """Use the public status table as the source roster."""
+    from anicat.extractor import parse_html
+    from anicat.urls import source_kind
+
     sources: dict[str, str] = {}
     for row in parse_html(index.read_text(encoding="utf-8")).select(
         "#sources tr[data-source-check]"
@@ -74,6 +76,8 @@ def on_source(url: str, host: str) -> bool:
 
 def site_page(client: Anime1Client, url: str, host: str) -> tuple[str, str]:
     """Fetch source HTML, following at most one HTTPS redirect within the site."""
+    from anicat.errors import FetchError
+
     for _ in range(2):
         if not on_source(url, host):
             raise FetchError("跨站轉址")
@@ -91,6 +95,9 @@ def site_page(client: Anime1Client, url: str, host: str) -> tuple[str, str]:
 
 def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str | None]:
     """Pick the first episode and series links in the site's listing order."""
+    from anicat.extractor import parse_html
+    from anicat.urls import canonicalize_anime1_one_url, is_episode_url, is_season_url
+
     season_url = None
     for anchor in parse_html(html).select("a[href]"):
         href = anchor.get("href")
@@ -109,29 +116,29 @@ def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str 
     return None, season_url
 
 
-def looks_like_playlist(prefix: bytes) -> bool:
-    lines = prefix.decode("utf-8-sig", errors="replace").splitlines()
-    return bool(
-        lines
-        and lines[0].strip() == "#EXTM3U"
-        and any(line.startswith(("#EXTINF:", "#EXT-X-STREAM-INF:")) for line in lines[1:])
-    )
-
-
 def failure_detail(error: Exception) -> str:
+    import requests
+
+    from anicat.errors import DownloadError, FetchError, ParseError
+
     cause = error.__cause__ if error.__cause__ is not None else error
     if isinstance(cause, requests.RequestException) and cause.response is not None:
         with cause.response as response:
             if response.headers.get("cf-mitigated") == "challenge":
                 return "Cloudflare 驗證"
             return f"HTTP {response.status_code}"
-    if isinstance(error, FetchError) and error.__cause__ is None:
-        return str(error)
+    if isinstance(error, (DownloadError, FetchError, ParseError)) and error.__cause__ is None:
+        # The downloader appends the playlist URL, which can contain a signed token.
+        return str(error).split(": ", 1)[0]
     return type(cause).__name__
 
 
 def probe(host: str) -> tuple[Status, str]:
-    with Anime1Client(timeout=(8, 12), retries=0) as client:
+    from anicat.client import Anime1Client
+    from anicat.extractor import Anime1Extractor
+    from anicat.hls_downloader import _validate_hls_sources
+
+    with Anime1Client(timeout=(8, 12), retries=1) as client:
         client.session.max_redirects = 2
         try:
             homepage, home_url = site_page(client, f"https://{host}/", host)
@@ -148,23 +155,11 @@ def probe(host: str) -> tuple[Status, str]:
                 return Status.PARSE_FAILED, "找不到單集連結"
 
             stage = "解析播放器"
-            episode, episode_url = site_page(client, episode_url, host)
-            playlist_url, _, _ = parse_hls_episode(
-                episode, episode_url, lambda url: site_page(client, url, host)[0]
-            )
+            episode = Anime1Extractor(client).episode(episode_url)
 
-            stage = "讀取播放清單"
-            with client.request(
-                "GET",
-                playlist_url,
-                headers={"Referer": episode_url},
-                stream=True,
-            ) as response:
-                if not 200 <= response.status_code < 300:
-                    return Status.PARSE_FAILED, f"{stage} HTTP {response.status_code}"
-                if looks_like_playlist(next(response.iter_content(chunk_size=8192), b"")):
-                    return Status.HEALTHY, f"HLS HTTP {response.status_code}"
-                return Status.PARSE_FAILED, "回應不是 HLS 播放清單"
+            stage = "驗證播放清單"
+            manifest = _validate_hls_sources(episode.stream_url, episode, timeout=12)
+            return Status.HEALTHY, f"HLS 媒體播放清單已驗證（{manifest.segment_count} 段）"
         except Exception as error:
             return Status.PARSE_FAILED, f"{stage}：{failure_detail(error)}"
 
@@ -179,6 +174,32 @@ def badge(label: str, background: str, *, width: int = 68, foreground: str = "#f
         font-family="system-ui,sans-serif" font-size="12">{caption}</text>
 </svg>
 """
+
+
+class BadgeImages(HTMLParser):
+    """Read local status badge filenames without loading AniCat or its dependencies."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.names: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "img" and (src := dict(attrs).get("src")):
+            path = Path(src)
+            if path.parent == Path("status") and path.suffix == ".svg":
+                self.names.add(path.name)
+
+
+def write_fallback(output: Path) -> None:
+    images = BadgeImages()
+    images.feed(WEBSITE.read_text(encoding="utf-8"))
+    images.close()
+    checked_at = datetime.now(TAIPEI).strftime("%Y-%m-%d %H:%M")
+    output.mkdir(parents=True, exist_ok=True)
+    for name in sorted(images.names - {"checked-at.svg"}):
+        (output / name).write_text(badge("檢查失敗", "#a62626"), encoding="utf-8")
+    timestamp = badge(f"檢查失敗 {checked_at}（台灣）", "#a62626", width=226)
+    (output / "checked-at.svg").write_text(timestamp, encoding="utf-8")
 
 
 def main(output: Path) -> None:
@@ -197,10 +218,15 @@ def main(output: Path) -> None:
     (output / "checked-at.svg").write_text(timestamp, encoding="utf-8")
 
     if github_output := os.environ.get("GITHUB_OUTPUT"):
-        health = {host: status == Status.HEALTHY for host, (status, _) in results.items()}
+        health = {
+            host: {"status": status, "detail": detail} for host, (status, detail) in results.items()
+        }
         with Path(github_output).open("a", encoding="utf-8") as file:
             print(f"health={json.dumps(health, separators=(',', ':'))}", file=file)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    if sys.argv[1] == "--fallback":
+        write_fallback(Path(sys.argv[2]))
+    else:
+        main(Path(sys.argv[1]))
