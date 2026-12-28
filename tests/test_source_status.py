@@ -51,6 +51,17 @@ class SourceStatusTests(unittest.TestCase):
                 self.assertIn(description, detail)
                 self.assertEqual(request.call_count, len(responses))
 
+    def test_failure_reports_innermost_exception_type_without_messages(self):
+        secret = "https://cdn.example/variant.m3u8?token=private"
+        transport = requests.ConnectionError(secret)
+        wrapped = OSError(secret)
+        wrapped.__cause__ = ConnectionResetError(secret)
+        transport.__context__ = wrapped
+        with patch("requests.Session.request", side_effect=transport):
+            status, detail = PROBE("anime1.cc")
+        self.assertEqual(status, STATUS.UNREACHABLE)
+        self.assertEqual(detail, "ConnectionError(ConnectionResetError)")
+
     def test_follows_master_and_validates_final_media_without_requesting_segments(self):
         home = response('<a href="/123-1-2">最新一集</a>')
         episode = response(
@@ -59,7 +70,11 @@ class SourceStatusTests(unittest.TestCase):
         )
         cases = (
             (response(status=404), STATUS.PARSE_FAILED, "HTTP 404"),
-            (response(MEDIA.removesuffix("#EXT-X-ENDLIST\n")), STATUS.PARSE_FAILED, "not complete"),
+            (
+                response(MEDIA.removesuffix("#EXT-X-ENDLIST\n")),
+                STATUS.PARSE_FAILED,
+                "DownloadError",
+            ),
             (response(MEDIA), STATUS.HEALTHY, "HLS 媒體播放清單已驗證（1 段）"),
         )
         for variant, expected, description in cases:
@@ -94,7 +109,7 @@ class SourceStatusTests(unittest.TestCase):
         with patch("requests.Session.request", side_effect=responses) as request:
             status, detail = PROBE("anime1.one")
         self.assertEqual(status, STATUS.PARSE_FAILED)
-        self.assertIn("unexpected redirect", detail)
+        self.assertEqual(detail, "解析播放器：FetchError")
         self.assertEqual(request.call_count, 2)
         self.assertFalse(request.call_args.kwargs["allow_redirects"])
 
@@ -137,7 +152,7 @@ class SourceStatusTests(unittest.TestCase):
         for first_variant, second_variant, expected, description in cases:
             with (
                 self.subTest(description=description, expected=expected),
-                patch.dict(retry.__globals__, {"run_probe": PROBE}),
+                patch("time.sleep") as sleep,
                 patch("sys.stdout", new_callable=StringIO) as stdout,
                 patch(
                     "requests.Session.request",
@@ -156,7 +171,8 @@ class SourceStatusTests(unittest.TestCase):
                 status, detail = retry("anime1.cc")
                 self.assertEqual(status, expected)
                 self.assertIn(description, detail)
-                self.assertIn("再檢查一次", stdout.getvalue())
+                self.assertIn("30 秒後再檢查一次", stdout.getvalue())
+                sleep.assert_called_once_with(30)
                 self.assertEqual(
                     [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
                     [
@@ -167,20 +183,6 @@ class SourceStatusTests(unittest.TestCase):
                     ]
                     * 2,
                 )
-
-    def test_stalled_probe_counts_as_one_failed_attempt(self):
-        run_probe = STATUS_SCRIPT["run_probe"]
-        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("probe", 360)) as child:
-            status, detail = run_probe("anime1.cc")
-        self.assertEqual(status, STATUS.UNREACHABLE)
-        self.assertIn("360 秒", detail)
-        child.assert_called_once_with(
-            [sys.executable, str(SCRIPT), "--probe", "anime1.cc"],
-            check=True,
-            stdout=subprocess.PIPE,
-            text=True,
-            timeout=360,
-        )
 
     def test_status_table_supplies_active_and_static_sources(self):
         sources = STATUS_SCRIPT["read_sources"](STATUS_SCRIPT["WEBSITE"])
@@ -198,13 +200,14 @@ class SourceStatusTests(unittest.TestCase):
             "anime1.cc": (STATUS.PARSE_FAILED, "解析播放器"),
             "anime1.in": (STATUS.UNREACHABLE, "HTTP 503"),
         }
-        run_probe = Mock(side_effect=results.__getitem__)
+        probe = Mock(side_effect=results.__getitem__)
         with TemporaryDirectory() as directory:
             output = Path(directory)
             github_output = output / "github-output"
             with (
                 patch.dict("os.environ", {"GITHUB_OUTPUT": str(github_output)}),
-                patch.dict(main.__globals__, {"run_probe": run_probe}),
+                patch.dict(main.__globals__, {"probe": probe}),
+                patch("time.sleep") as sleep,
                 patch("sys.stdout", new_callable=StringIO) as stdout,
             ):
                 main(output)
@@ -215,9 +218,10 @@ class SourceStatusTests(unittest.TestCase):
             self.assertIn("最近檢查", (output / "checked-at.svg").read_text(encoding="utf-8"))
             self.assertIn("anime1.in: 無法連線 (HTTP 503)", stdout.getvalue())
             self.assertCountEqual(
-                [call.args[0] for call in run_probe.call_args_list],
+                [call.args[0] for call in probe.call_args_list],
                 ["anime1.one", "anime1.cc", "anime1.cc", "anime1.in", "anime1.in"],
             )
+            self.assertEqual([call.args for call in sleep.call_args_list], [(30,), (30,)])
             raw = github_output.read_text(encoding="utf-8").removeprefix("health=")
             self.assertEqual(
                 json.loads(raw),

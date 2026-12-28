@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -20,8 +20,6 @@ if TYPE_CHECKING:
 
 TAIPEI = timezone(timedelta(hours=8))
 WEBSITE = Path(__file__).resolve().parents[2] / "website/index.html"
-# A wall-clock limit is needed because HTTP read timeouts apply between reads.
-PROBE_TIMEOUT_SECONDS = 360
 
 
 class Status(StrEnum):
@@ -30,6 +28,12 @@ class Status(StrEnum):
     UNREACHABLE = "無法連線"
     UNAVAILABLE = "異常"
     RETIRED = "停運"
+
+
+class SitePageError(Exception):
+    def __init__(self, detail: str) -> None:
+        super().__init__()
+        self.detail = detail
 
 
 COLORS = {
@@ -79,21 +83,19 @@ def on_source(url: str, host: str) -> bool:
 
 def site_page(client: Anime1Client, url: str, host: str) -> tuple[str, str]:
     """Fetch source HTML, following at most one HTTPS redirect within the site."""
-    from anicat.errors import FetchError
-
     for _ in range(2):
         if not on_source(url, host):
-            raise FetchError("跨站轉址")
+            raise SitePageError("跨站轉址")
         with client.request("GET", url, allow_redirects=False) as response:
             if response.headers.get("cf-mitigated") == "challenge":
-                raise FetchError("Cloudflare 驗證")
+                raise SitePageError("Cloudflare 驗證")
             if response.is_redirect:
                 url = urljoin(url, response.headers["Location"])
                 continue
             if not 200 <= response.status_code < 300:
-                raise FetchError(f"HTTP {response.status_code}")
+                raise SitePageError(f"HTTP {response.status_code}")
             return response.text, url
-    raise FetchError("轉址次數超出限制")
+    raise SitePageError("轉址次數超出限制")
 
 
 def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str | None]:
@@ -122,18 +124,28 @@ def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str 
 def failure_detail(error: Exception) -> str:
     import requests
 
-    from anicat.errors import DownloadError, FetchError, ParseError
-
     cause = error.__cause__ if error.__cause__ is not None else error
+    root = cause
+    seen = {id(root)}
+    while next_error := root.__cause__ or (
+        root.__context__ if not root.__suppress_context__ else None
+    ):
+        if id(next_error) in seen:
+            break
+        seen.add(id(next_error))
+        root = next_error
+    kind = type(cause).__name__
+    if root is not cause:
+        kind = f"{kind}({type(root).__name__})"
+
+    if isinstance(error, SitePageError):
+        return f"{error.detail}（{kind}）"
     if isinstance(cause, requests.RequestException) and cause.response is not None:
         with cause.response as response:
             if response.headers.get("cf-mitigated") == "challenge":
-                return "Cloudflare 驗證"
-            return f"HTTP {response.status_code}"
-    if isinstance(error, (DownloadError, FetchError, ParseError)) and error.__cause__ is None:
-        # The downloader appends the playlist URL, which can contain a signed token.
-        return str(error).split(": ", 1)[0]
-    return type(cause).__name__
+                return f"Cloudflare 驗證（{kind}）"
+            return f"HTTP {response.status_code}（{kind}）"
+    return kind
 
 
 def probe(host: str) -> tuple[Status, str]:
@@ -170,27 +182,13 @@ def probe(host: str) -> tuple[Status, str]:
             return Status.PARSE_FAILED, f"{stage}：{failure_detail(error)}"
 
 
-def run_probe(host: str) -> tuple[Status, str]:
-    try:
-        completed = subprocess.run(
-            [sys.executable, __file__, "--probe", host],
-            check=True,
-            stdout=subprocess.PIPE,
-            text=True,
-            timeout=PROBE_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        return Status.UNREACHABLE, f"整站檢查超過 {PROBE_TIMEOUT_SECONDS} 秒"
-    status, detail = json.loads(completed.stdout)
-    return Status(status), detail
-
-
 def probe_with_retry(host: str) -> tuple[Status, str]:
-    status, detail = run_probe(host)
+    status, detail = probe(host)
     if status == Status.HEALTHY:
         return status, detail
-    print(f"{host}: {status} ({detail}) · 再檢查一次")
-    return run_probe(host)
+    print(f"{host}: {status} ({detail}) · 30 秒後再檢查一次", flush=True)
+    time.sleep(30)
+    return probe(host)
 
 
 def badge(label: str, background: str, *, width: int = 68, foreground: str = "#fff") -> str:
@@ -270,7 +268,5 @@ def main(output: Path) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "--fallback":
         write_fallback(Path(sys.argv[2]))
-    elif sys.argv[1] == "--probe":
-        print(json.dumps(probe(sys.argv[2])))
     else:
         main(Path(sys.argv[1]))
