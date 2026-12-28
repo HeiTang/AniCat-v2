@@ -136,6 +136,8 @@ gh workflow run pages.yml --ref main
 
 有 HLS 來源異常時，通知 job 會開「AniCat 來源功能異常」issue，或在 `github-actions[bot]` 已建立的同名未關閉 issue 留言更新。全部監測來源恢復時留言並關閉。若檢查步驟本身失敗，網站仍會部署，官網與 README 顯示「檢查失敗」及當次時間，通知 job 則會標記失敗。
 
+來源永久停運時，將 `website/index.html` 對應列的 `data-source-check` 改成 `retired`，停止檢查該來源，也會從 issue 留言的檢查結果中移除。
+
 GitHub 可能延後或略過排程，也會在公開 repo 超過 60 天沒有活動後自動停用排程。若標籤超過兩天未更新，先檢查 workflow 是否仍啟用與最近的部署結果。需要時執行 `gh workflow enable pages.yml`，再用 `gh workflow run pages.yml --ref main` 手動更新。 [GitHub 排程說明](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
 
 ## 程式風格

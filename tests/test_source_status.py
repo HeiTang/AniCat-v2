@@ -7,7 +7,7 @@ import unittest
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import requests
 
@@ -36,8 +36,8 @@ class SourceStatusTests(unittest.TestCase):
     def test_homepage_failures_are_unreachable(self):
         cases = (
             ([response(headers={"cf-mitigated": "challenge"})], "Cloudflare"),
-            ([response(status=503), response(status=503)], "HTTP 503"),
-            ([requests.ConnectionError(), requests.ConnectionError()], "ConnectionError"),
+            ([response(status=503)], "HTTP 503"),
+            ([requests.ConnectionError()], "ConnectionError"),
             (
                 [response(status=301, headers={"Location": "https://other.example/"})],
                 "跨站轉址",
@@ -45,10 +45,7 @@ class SourceStatusTests(unittest.TestCase):
         )
         for responses, description in cases:
             with self.subTest(description=description):
-                with (
-                    patch("requests.Session.request", side_effect=responses) as request,
-                    patch("anicat.client.time.sleep"),
-                ):
+                with patch("requests.Session.request", side_effect=responses) as request:
                     status, detail = PROBE("anime1.cc")
                 self.assertEqual(status, STATUS.UNREACHABLE)
                 self.assertIn(description, detail)
@@ -84,6 +81,7 @@ class SourceStatusTests(unittest.TestCase):
                     ],
                 )
                 for playlist in request.call_args_list[2:]:
+                    self.assertEqual(playlist.kwargs["timeout"], (30, 30))
                     self.assertEqual(
                         playlist.kwargs["headers"], {"Referer": "https://anime1.cc/123-1-2"}
                     )
@@ -100,9 +98,8 @@ class SourceStatusTests(unittest.TestCase):
         self.assertEqual(request.call_count, 2)
         self.assertFalse(request.call_args.kwargs["allow_redirects"])
 
-    def test_check_retries_transient_failure_and_reads_only_one_listing(self):
+    def test_check_reads_only_one_listing(self):
         responses = [
-            requests.ReadTimeout(),
             response(
                 '<a href="https://other.example/203-10000001">外站</a><a href="/203/">作品</a>'
             ),
@@ -111,22 +108,78 @@ class SourceStatusTests(unittest.TestCase):
             response('<video><source src="https://cdn.example/media.m3u8"></video>'),
             response(MEDIA),
         ]
-        with (
-            patch("requests.Session.request", side_effect=responses) as request,
-            patch("anicat.client.time.sleep"),
-        ):
+        with patch("requests.Session.request", side_effect=responses) as request:
             self.assertEqual(PROBE("anime1.one")[0], STATUS.HEALTHY)
 
         self.assertEqual(
             [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
             [
                 "https://anime1.one/",
-                "https://anime1.one/",
                 "https://anime1.one/203/",
                 "https://anime1.one/203-10000001",
                 "https://anime1.one/_player_x_/203",
                 "https://cdn.example/media.m3u8",
             ],
+        )
+
+    def test_retries_an_entire_probe_when_the_playlist_fails(self):
+        home = response('<a href="/123-1-2">最新一集</a>')
+        episode = response(
+            '<h1 class="entry-title">測試</h1>'
+            '<iframe src="/_player?url=https://cdn.example/master.m3u8"></iframe>'
+        )
+        retry = STATUS_SCRIPT["probe_with_retry"]
+        cases = (
+            (requests.ReadTimeout(), response(MEDIA), STATUS.HEALTHY, "1 段"),
+            (response(status=502), response(MEDIA), STATUS.HEALTHY, "1 段"),
+            (response(status=502), response(status=502), STATUS.PARSE_FAILED, "HTTP 502"),
+        )
+        for first_variant, second_variant, expected, description in cases:
+            with (
+                self.subTest(description=description, expected=expected),
+                patch.dict(retry.__globals__, {"run_probe": PROBE}),
+                patch("sys.stdout", new_callable=StringIO) as stdout,
+                patch(
+                    "requests.Session.request",
+                    side_effect=[
+                        home,
+                        episode,
+                        response(MASTER),
+                        first_variant,
+                        home,
+                        episode,
+                        response(MASTER),
+                        second_variant,
+                    ],
+                ) as request,
+            ):
+                status, detail = retry("anime1.cc")
+                self.assertEqual(status, expected)
+                self.assertIn(description, detail)
+                self.assertIn("再檢查一次", stdout.getvalue())
+                self.assertEqual(
+                    [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
+                    [
+                        "https://anime1.cc/",
+                        "https://anime1.cc/123-1-2",
+                        "https://cdn.example/master.m3u8",
+                        "https://cdn.example/variant.m3u8",
+                    ]
+                    * 2,
+                )
+
+    def test_stalled_probe_counts_as_one_failed_attempt(self):
+        run_probe = STATUS_SCRIPT["run_probe"]
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("probe", 360)) as child:
+            status, detail = run_probe("anime1.cc")
+        self.assertEqual(status, STATUS.UNREACHABLE)
+        self.assertIn("360 秒", detail)
+        child.assert_called_once_with(
+            [sys.executable, str(SCRIPT), "--probe", "anime1.cc"],
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=360,
         )
 
     def test_status_table_supplies_active_and_static_sources(self):
@@ -145,12 +198,13 @@ class SourceStatusTests(unittest.TestCase):
             "anime1.cc": (STATUS.PARSE_FAILED, "解析播放器"),
             "anime1.in": (STATUS.UNREACHABLE, "HTTP 503"),
         }
+        run_probe = Mock(side_effect=results.__getitem__)
         with TemporaryDirectory() as directory:
             output = Path(directory)
             github_output = output / "github-output"
             with (
                 patch.dict("os.environ", {"GITHUB_OUTPUT": str(github_output)}),
-                patch.dict(main.__globals__, {"probe": results.__getitem__}),
+                patch.dict(main.__globals__, {"run_probe": run_probe}),
                 patch("sys.stdout", new_callable=StringIO) as stdout,
             ):
                 main(output)
@@ -160,6 +214,10 @@ class SourceStatusTests(unittest.TestCase):
                 )
             self.assertIn("最近檢查", (output / "checked-at.svg").read_text(encoding="utf-8"))
             self.assertIn("anime1.in: 無法連線 (HTTP 503)", stdout.getvalue())
+            self.assertCountEqual(
+                [call.args[0] for call in run_probe.call_args_list],
+                ["anime1.one", "anime1.cc", "anime1.cc", "anime1.in", "anime1.in"],
+            )
             raw = github_output.read_text(encoding="utf-8").removeprefix("health=")
             self.assertEqual(
                 json.loads(raw),
@@ -179,9 +237,11 @@ class SourceStatusTests(unittest.TestCase):
             index = STATUS_SCRIPT["WEBSITE"].read_text(encoding="utf-8")
             expected = set(re.findall(r'src="status/([^"/]+\.svg)"', index))
             self.assertEqual({path.name for path in output.glob("*.svg")}, expected)
+            static_labels = {"anime1.me.svg": "停運", "anime1.pw.svg": "異常"}
             for name in expected - {"checked-at.svg"}:
+                label = static_labels.get(name, "檢查失敗")
                 self.assertIn(
-                    "<title>檢查失敗</title>", (output / name).read_text(encoding="utf-8")
+                    f"<title>{label}</title>", (output / name).read_text(encoding="utf-8")
                 )
             self.assertRegex(
                 (output / "checked-at.svg").read_text(encoding="utf-8"),

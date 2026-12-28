@@ -24,7 +24,7 @@ jobs:
   build:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 22
     permissions:
       contents: read
       pages: read
@@ -55,9 +55,10 @@ jobs:
         id: source-check
         if: steps.uv.outcome == 'success' && steps.python.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 5
+        # Three probes run in parallel. Each can spend 2 × 6 min, plus the uv sync budget.
+        timeout-minutes: 16
         run: |
-          uv sync --locked --no-dev
+          timeout --kill-after=5s 3m uv sync --locked --no-dev
           uv run --locked --no-dev --no-sync python .github/scripts/source_status.py website/status
 
       - name: Write fallback status badges

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 
 TAIPEI = timezone(timedelta(hours=8))
 WEBSITE = Path(__file__).resolve().parents[2] / "website/index.html"
+# A wall-clock limit is needed because HTTP read timeouts apply between reads.
+PROBE_TIMEOUT_SECONDS = 360
 
 
 class Status(StrEnum):
@@ -135,10 +138,11 @@ def failure_detail(error: Exception) -> str:
 
 def probe(host: str) -> tuple[Status, str]:
     from anicat.client import Anime1Client
+    from anicat.constants import DEFAULT_READ_TIMEOUT
     from anicat.extractor import Anime1Extractor
     from anicat.hls_downloader import _validate_hls_sources
 
-    with Anime1Client(timeout=(8, 12), retries=1) as client:
+    with Anime1Client(timeout=(8, 12), retries=0) as client:
         client.session.max_redirects = 2
         try:
             homepage, home_url = site_page(client, f"https://{host}/", host)
@@ -158,10 +162,35 @@ def probe(host: str) -> tuple[Status, str]:
             episode = Anime1Extractor(client).episode(episode_url)
 
             stage = "驗證播放清單"
-            manifest = _validate_hls_sources(episode.stream_url, episode, timeout=12)
+            manifest = _validate_hls_sources(
+                episode.stream_url, episode, timeout=DEFAULT_READ_TIMEOUT
+            )
             return Status.HEALTHY, f"HLS 媒體播放清單已驗證（{manifest.segment_count} 段）"
         except Exception as error:
             return Status.PARSE_FAILED, f"{stage}：{failure_detail(error)}"
+
+
+def run_probe(host: str) -> tuple[Status, str]:
+    try:
+        completed = subprocess.run(
+            [sys.executable, __file__, "--probe", host],
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=PROBE_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return Status.UNREACHABLE, f"整站檢查超過 {PROBE_TIMEOUT_SECONDS} 秒"
+    status, detail = json.loads(completed.stdout)
+    return Status(status), detail
+
+
+def probe_with_retry(host: str) -> tuple[Status, str]:
+    status, detail = run_probe(host)
+    if status == Status.HEALTHY:
+        return status, detail
+    print(f"{host}: {status} ({detail}) · 再檢查一次")
+    return run_probe(host)
 
 
 def badge(label: str, background: str, *, width: int = 68, foreground: str = "#fff") -> str:
@@ -181,13 +210,20 @@ class BadgeImages(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__()
-        self.names: set[str] = set()
+        self.modes: dict[str, str] = {}
+        self.row_mode = ""
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "tr":
+            self.row_mode = dict(attrs).get("data-source-check") or ""
         if tag == "img" and (src := dict(attrs).get("src")):
             path = Path(src)
             if path.parent == Path("status") and path.suffix == ".svg":
-                self.names.add(path.name)
+                self.modes[path.name] = self.row_mode
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "tr":
+            self.row_mode = ""
 
 
 def write_fallback(output: Path) -> None:
@@ -196,8 +232,14 @@ def write_fallback(output: Path) -> None:
     images.close()
     checked_at = datetime.now(TAIPEI).strftime("%Y-%m-%d %H:%M")
     output.mkdir(parents=True, exist_ok=True)
-    for name in sorted(images.names - {"checked-at.svg"}):
-        (output / name).write_text(badge("檢查失敗", "#a62626"), encoding="utf-8")
+    for name, mode in images.modes.items():
+        if name == "checked-at.svg":
+            continue
+        label, color = "檢查失敗", "#a62626"
+        if mode in STATIC_RESULTS:
+            status, _ = STATIC_RESULTS[mode]
+            label, color = status, COLORS[status]
+        (output / name).write_text(badge(label, color), encoding="utf-8")
     timestamp = badge(f"檢查失敗 {checked_at}（台灣）", "#a62626", width=226)
     (output / "checked-at.svg").write_text(timestamp, encoding="utf-8")
 
@@ -207,7 +249,7 @@ def main(output: Path) -> None:
     active = [host for host, mode in sources.items() if mode == "hls"]
     output.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=len(active)) as executor:
-        results = dict(zip(active, executor.map(probe, active), strict=True))
+        results = dict(zip(active, executor.map(probe_with_retry, active), strict=True))
     checked_at = datetime.now(TAIPEI).strftime("%Y-%m-%d %H:%M")
     for host, mode in sources.items():
         status, detail = results[host] if mode == "hls" else STATIC_RESULTS[mode]
@@ -228,5 +270,7 @@ def main(output: Path) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "--fallback":
         write_fallback(Path(sys.argv[2]))
+    elif sys.argv[1] == "--probe":
+        print(json.dumps(probe(sys.argv[2])))
     else:
         main(Path(sys.argv[1]))
