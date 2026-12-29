@@ -62,7 +62,7 @@ build-backend = "setuptools.build_meta"
 
 [dependency-groups]
 desktop = [
-    "pillow>=12,<13",
+    "pillow>=12,<14",
     "pyinstaller>=6.22,<7",
 ]
 dev = [
