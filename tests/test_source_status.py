@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import requests
+from requests.adapters import HTTPAdapter
 from urllib3.exceptions import ProtocolError
 
 from anicat.errors import DownloadError, FetchError, ParseError
@@ -333,6 +334,53 @@ class SourceStatusTests(unittest.TestCase):
             response(status=302, headers={"Location": "ftp://cdn.example/variant.m3u8"}),
         ):
             self.assertEqual(PROBE("anime1.cc")[0], STATUS.UNVERIFIED)
+
+    def test_invalid_playlist_hostname_is_classified_by_url_origin(self):
+        send = HTTPAdapter.send
+        for host in ("cdn..example", "a" * 64 + ".example"):
+            target = f"https://{host}/variant.m3u8?token=private"
+            for redirected in (True, False):
+                third = (
+                    response(status=302, headers={"Location": target})
+                    if redirected
+                    else response(MASTER.replace("variant.m3u8", target))
+                )
+                pending = iter((response(HOME), response(EPISODE), third))
+
+                def send_or_validate(adapter, request, *, pending=pending, **kwargs):
+                    result = next(pending, None)
+                    if result is None:
+                        return send(adapter, request, **kwargs)
+                    result.url = request.url
+                    result.request = request
+                    return result
+
+                with (
+                    self.subTest(host=host, redirected=redirected),
+                    patch("requests.adapters.HTTPAdapter.send", send_or_validate),
+                    patch("requests.sessions.get_environ_proxies", return_value={}),
+                    patch("socket.getaddrinfo", side_effect=AssertionError("Unexpected DNS")),
+                ):
+                    status, detail = PROBE("anime1.cc")
+                    self.assertEqual(
+                        status, STATUS.UNVERIFIED if redirected else STATUS.PARSE_FAILED
+                    )
+                    self.assertNotRegex(detail, r"https?://|token|private")
+
+    def test_playlist_accepts_header_variants(self):
+        cases = {
+            "trailing space and tab": MEDIA.replace("#EXTM3U", "#EXTM3U \t"),
+            "header attributes": MEDIA.replace("#EXTM3U", '#EXTM3U x-tvg-url="guide.xml"'),
+            "CRLF": MEDIA.replace("\n", "\r\n"),
+            "BOM": "\ufeff" + MEDIA,
+            "leading whitespace": " \t\r\n" + MEDIA,
+        }
+        for variation, body in cases.items():
+            with (
+                self.subTest(variation=variation),
+                mock_http(response(HOME), response(EPISODE), response(body)),
+            ):
+                self.assertEqual(PROBE("anime1.cc")[0], STATUS.HEALTHY)
 
     def test_playlist_html_or_non_manifest_response_is_unverified(self):
         cases = (

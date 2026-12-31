@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+from codecs import BOM_UTF8
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -218,12 +219,9 @@ def probe(host: str) -> tuple[Status, str]:
             super().__init__()
             self.source_host = source_host
 
-        def get_redirect_target(self, response: requests.Response) -> str | None:
+        def resolve_redirects(self, *args: Any, **kwargs: Any) -> Iterator[Any]:
             try:
-                target = super().get_redirect_target(response)
-                if target:
-                    urljoin(response.url, target)
-                return target
+                yield from super().resolve_redirects(*args, **kwargs)
             except ValueError as error:
                 raise AccessError("無效轉址") from error
 
@@ -255,8 +253,10 @@ def probe(host: str) -> tuple[Status, str]:
             content_type = (
                 response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
             )
-            header = response.text.lstrip("\ufeff \t\r\n").partition("\n")[0].rstrip("\r")
-            if content_type == "text/html" or header != "#EXTM3U":
+            if response.content.startswith(BOM_UTF8):
+                response.encoding = "utf-8-sig"
+            playlist = response.text.lstrip("\ufeff \t\r\n")
+            if content_type == "text/html" or not playlist.startswith("#EXTM3U"):
                 with response:
                     raise AccessError("未收到 HLS 播放清單")
             return response
