@@ -13,7 +13,7 @@ from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlparse, urlsplit
 from xml.sax.saxutils import escape
 
 if TYPE_CHECKING:
@@ -125,7 +125,7 @@ def request_hostname(url: str | None) -> str | None:
         hostname = urlsplit(url).hostname
     except ValueError:
         return None
-    if hostname and re.fullmatch(r"[a-z0-9.:-]+", hostname):
+    if hostname and re.fullmatch(r"[a-z0-9._:-]+", hostname):
         return hostname
     return None
 
@@ -158,7 +158,7 @@ def failure_detail(error: Exception, status_code: int | None = None) -> str:
     elif isinstance(error, (DownloadError, FetchError, ParseError)) and cause is error:
         # AniCat's static reasons precede any upstream data after the colon.
         prefix = str(error).partition(":")[0]
-        if re.fullmatch(r"[\w ()#-]+", prefix):
+        if re.fullmatch(r"[\w ()#;=-]+", prefix):
             reason = prefix
 
     http = f"HTTP {status_code}" if status_code is not None else None
@@ -178,24 +178,19 @@ def probe(host: str) -> tuple[Status, str]:
     request_host = None
     status_code = None
 
+    def record_response(response: requests.Response, **kwargs: Any) -> None:
+        nonlocal status_code
+        status_code = response.status_code
+
     class ProbeSession(requests.Session):
-        def request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
+        def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
             nonlocal request_host, status_code
-            request_host = request_hostname(url)
+            request_host = request_hostname(request.url)
             status_code = None
-            try:
-                response = super().request(method, url, **kwargs)
-            except requests.RequestException as error:
-                if error.response is not None:
-                    status_code = error.response.status_code
-                target = error.request.url if error.request is not None else None
-                if error.response is not None and error.response.url:
-                    target = error.response.url
-                request_host = request_hostname(target) or request_host
-                raise
-            request_host = request_hostname(response.url) or request_host
-            status_code = response.status_code
-            return response
+            # Redirects call send again. The hook runs before requests reads the body.
+            if record_response not in request.hooks["response"]:
+                request.register_hook("response", record_response)
+            return super().send(request, **kwargs)
 
     def get_playlist(url: str, **kwargs: Any) -> requests.Response:
         # Match requests.get's fresh session for each playlist fetch.
@@ -203,7 +198,7 @@ def probe(host: str) -> tuple[Status, str]:
             return session.get(url, **kwargs)
 
     def context() -> str:
-        path = urlsplit(episode_url).path if episode_url else "未選定"
+        path = urlparse(episode_url).path if episode_url else "未選定"
         return f" · 單集 {path} · 主機 {request_host or '未知'}"
 
     with Anime1Client(session=ProbeSession(), timeout=(8, 12), retries=0) as client:
@@ -220,7 +215,10 @@ def probe(host: str) -> tuple[Status, str]:
                 listing, listing_url = site_page(client, season_url, host)
                 episode_url, _ = listing_links(listing, listing_url, host)
             if episode_url is None:
-                return Status.PARSE_FAILED, f"{stage}：找不到單集連結{context()}"
+                return (
+                    Status.PARSE_FAILED,
+                    f"{stage}：找不到單集連結 · HTTP {status_code}{context()}",
+                )
 
             stage = "解析播放器"
             episode = Anime1Extractor(client).episode(episode_url)

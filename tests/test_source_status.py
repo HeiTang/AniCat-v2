@@ -4,12 +4,13 @@ import runpy
 import subprocess
 import sys
 import unittest
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import requests
+from urllib3.exceptions import ProtocolError
 
 from anicat.errors import DownloadError, FetchError, ParseError
 
@@ -20,19 +21,40 @@ PROBE = STATUS_SCRIPT["probe"]
 
 MASTER = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvariant.m3u8\n"
 MEDIA = "#EXTM3U\n#EXTINF:5.0,\nsegment.ts\n#EXT-X-ENDLIST\n"
+HOME = '<a href="/123-1-2">最新一集</a>'
+EPISODE = (
+    '<h1 class="entry-title">測試</h1>'
+    '<iframe src="/_player?url=https://cdn.example/master.m3u8"></iframe>'
+)
 
 
-def response(text="", *, status=200, headers=None, url=None):
-    result = MagicMock(spec=requests.Response)
+def response(text="", *, status=200, headers=None):
+    result = requests.Response()
     result.status_code = status
-    result.headers = headers or {}
-    result.is_redirect = 300 <= status < 400 and "Location" in result.headers
-    result.text = text
-    result.url = url
-    result.__enter__.return_value = result
-    if status >= 400:
-        result.raise_for_status.side_effect = requests.HTTPError(response=result)
+    result.headers.update(headers or {})
+    result.encoding = "utf-8"
+    result._content = text.encode()
+    result._content_consumed = True
     return result
+
+
+def mock_http(*responses):
+    pending = iter(responses)
+
+    def send(request, **kwargs):
+        result = next(pending)
+        if isinstance(result, Exception):
+            raise result
+        result.url = request.url
+        result.request = request
+        return result
+
+    return patch("requests.adapters.HTTPAdapter.send", side_effect=send)
+
+
+class InterruptedBody(BytesIO):
+    def stream(self, *args, **kwargs):
+        raise ProtocolError("body interrupted")
 
 
 class SourceStatusTests(unittest.TestCase):
@@ -48,7 +70,7 @@ class SourceStatusTests(unittest.TestCase):
         )
         for responses, description in cases:
             with self.subTest(description=description):
-                with patch("requests.Session.request", side_effect=responses) as request:
+                with mock_http(*responses) as request:
                     status, detail = PROBE("anime1.cc")
                 self.assertEqual(status, STATUS.UNREACHABLE)
                 self.assertIn(description, detail)
@@ -60,7 +82,7 @@ class SourceStatusTests(unittest.TestCase):
         wrapped = OSError(secret)
         wrapped.__cause__ = ConnectionResetError(secret)
         transport.__context__ = wrapped
-        with patch("requests.Session.request", side_effect=transport):
+        with mock_http(transport):
             status, detail = PROBE("anime1.cc")
         self.assertEqual(status, STATUS.UNREACHABLE)
         self.assertEqual(
@@ -81,6 +103,69 @@ class SourceStatusTests(unittest.TestCase):
                     failure_detail(error_type(f"{reason}: {signed_url}")),
                     f"{reason}（{error_type.__name__}）",
                 )
+        for unsafe in ("cdn.example/signed", "playlist?token=private"):
+            self.assertEqual(failure_detail(DownloadError(unsafe)), "DownloadError")
+
+    def test_playlist_validation_keeps_fixed_reasons(self):
+        cases = (
+            (
+                'METHOD=AES-128,URI="key",IV=0xZZ',
+                "invalid HLS AES-128 IV; expected 16-byte hexadecimal value",
+            ),
+            ('METHOD=NONE,URI="key"', "HLS METHOD=NONE must not carry key attributes"),
+        )
+        for attributes, reason in cases:
+            with self.subTest(attributes=attributes):
+                playlist = MEDIA.replace("#EXTINF", f"#EXT-X-KEY:{attributes}\n#EXTINF")
+                with mock_http(response(HOME), response(EPISODE), response(playlist)):
+                    status, detail = PROBE("anime1.cc")
+                self.assertEqual(status, STATUS.PARSE_FAILED)
+                self.assertIn(f"{reason} · HTTP 200（DownloadError）", detail)
+
+    def test_redirect_connection_failure_reports_host_without_previous_status(self):
+        target = "https://cdn_1.example/media.m3u8?signature=private"
+        with mock_http(
+            response(HOME),
+            response(EPISODE),
+            response(status=302, headers={"Location": target}),
+            requests.ConnectionError(target),
+        ) as send:
+            status, detail = PROBE("anime1.cc")
+        self.assertEqual(send.call_args.args[0].url, target)
+        self.assertEqual(status, STATUS.PARSE_FAILED)
+        self.assertEqual(
+            detail, "驗證播放清單：ConnectionError · 單集 /123-1-2 · 主機 cdn_1.example"
+        )
+
+    def test_redirect_body_failure_reports_host_and_received_status(self):
+        target = "https://edge.example/media.m3u8?signature=private"
+        interrupted = response()
+        interrupted._content = False
+        interrupted._content_consumed = False
+        interrupted.raw = InterruptedBody()
+        with mock_http(
+            response(HOME),
+            response(EPISODE),
+            response(status=302, headers={"Location": target}),
+            interrupted,
+        ):
+            status, detail = PROBE("anime1.cc")
+        self.assertEqual(status, STATUS.PARSE_FAILED)
+        self.assertEqual(
+            detail,
+            "驗證播放清單：HTTP 200（ChunkedEncodingError(ProtocolError)）"
+            " · 單集 /123-1-2 · 主機 edge.example",
+        )
+
+    def test_request_hostname_rejects_invalid_characters(self):
+        hostname = STATUS_SCRIPT["request_hostname"]
+        self.assertIsNone(hostname("https://cdn%2f.example/media.m3u8"))
+
+    def test_missing_episode_reports_listing_http_status(self):
+        with mock_http(response("no links", status=200)):
+            status, detail = PROBE("anime1.cc")
+        self.assertEqual(status, STATUS.PARSE_FAILED)
+        self.assertEqual(detail, "選集：找不到單集連結 · HTTP 200 · 單集 未選定 · 主機 anime1.cc")
 
     def test_follows_master_and_validates_final_media_without_requesting_segments(self):
         home = response('<a href="/123-1-2?episode_token=private">最新一集</a>')
@@ -93,46 +178,44 @@ class SourceStatusTests(unittest.TestCase):
         master = response(MASTER.replace("variant.m3u8", variant_url))
         cases = (
             (
-                response(status=404, url=final_url),
+                [response(status=302, headers={"Location": final_url}), response(status=404)],
                 STATUS.PARSE_FAILED,
                 "驗證播放清單：HTTP 404（HTTPError） · 單集 /123-1-2 · 主機 edge.example",
             ),
             (
-                response(MEDIA.removesuffix("#EXT-X-ENDLIST\n")),
+                [response(MEDIA.removesuffix("#EXT-X-ENDLIST\n"))],
                 STATUS.PARSE_FAILED,
                 "驗證播放清單：HLS playlist is not complete · HTTP 200（DownloadError）"
                 " · 單集 /123-1-2 · 主機 variant.example",
             ),
             (
-                response(MEDIA, url=final_url),
+                [response(status=302, headers={"Location": final_url}), response(MEDIA)],
                 STATUS.HEALTHY,
                 "HLS 媒體播放清單已驗證（1 段） · 主機 edge.example",
             ),
         )
         for variant, expected, description in cases:
             with self.subTest(description=description):
-                with patch(
-                    "requests.Session.request",
-                    side_effect=[home, episode, master, variant],
-                ) as request:
+                with mock_http(home, episode, master, *variant) as request:
                     status, detail = PROBE("anime1.cc")
                 self.assertEqual(status, expected)
                 self.assertEqual(detail, description)
                 self.assertNotRegex(detail, r"https?://|\?|private|\.m3u8")
                 self.assertEqual(
-                    [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
+                    [call.args[0].url for call in request.call_args_list],
                     [
                         "https://anime1.cc/",
                         "https://anime1.cc/123-1-2?episode_token=private",
                         "https://cdn.example/master.m3u8",
                         variant_url,
-                    ],
+                    ]
+                    + ([final_url] if len(variant) == 2 else []),
                 )
                 for playlist in request.call_args_list[2:]:
                     self.assertEqual(playlist.kwargs["timeout"], (30, 30))
                     self.assertEqual(
-                        playlist.kwargs["headers"],
-                        {"Referer": "https://anime1.cc/123-1-2?episode_token=private"},
+                        playlist.args[0].headers["Referer"],
+                        "https://anime1.cc/123-1-2?episode_token=private",
                     )
 
     def test_one_uses_production_episode_redirect_policy(self):
@@ -140,7 +223,7 @@ class SourceStatusTests(unittest.TestCase):
             response('<a href="/203-10000001">新集</a>'),
             response(status=301, headers={"Location": "/203-10000002"}),
         ]
-        with patch("requests.Session.request", side_effect=responses) as request:
+        with mock_http(*responses) as request:
             status, detail = PROBE("anime1.one")
         self.assertEqual(status, STATUS.PARSE_FAILED)
         self.assertEqual(
@@ -149,14 +232,13 @@ class SourceStatusTests(unittest.TestCase):
             " · 單集 /203-10000001 · 主機 anime1.one",
         )
         self.assertEqual(request.call_count, 2)
-        self.assertFalse(request.call_args.kwargs["allow_redirects"])
 
     def test_player_failure_is_safe_in_logs_and_health_output(self):
         main = STATUS_SCRIPT["main"]
         player_url = "https://anime1.in/_player_x_/203?signature=private"
-        home = response('<a href="/show-10000001?token=private">新集</a>')
+        home = response('<a href="/show-10000001;token=private?token=private">新集</a>')
         episode = response(f'<h1 class="entry-title">新集</h1><iframe src="{player_url}"></iframe>')
-        player = response(status=502, url=player_url)
+        player = response(status=502)
         detail = "解析播放器：HTTP 502（HTTPError） · 單集 /show-10000001 · 主機 anime1.in"
         with TemporaryDirectory() as directory:
             output = Path(directory)
@@ -168,7 +250,7 @@ class SourceStatusTests(unittest.TestCase):
                 ),
                 patch("time.sleep"),
                 patch("sys.stdout", new_callable=StringIO) as stdout,
-                patch("requests.Session.request", side_effect=[home, episode, player] * 2),
+                mock_http(*([home, episode, player] * 2)),
             ):
                 main(output)
             log = stdout.getvalue()
@@ -189,11 +271,11 @@ class SourceStatusTests(unittest.TestCase):
             response('<video><source src="https://cdn.example/media.m3u8"></video>'),
             response(MEDIA),
         ]
-        with patch("requests.Session.request", side_effect=responses) as request:
+        with mock_http(*responses) as request:
             self.assertEqual(PROBE("anime1.one")[0], STATUS.HEALTHY)
 
         self.assertEqual(
-            [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
+            [call.args[0].url for call in request.call_args_list],
             [
                 "https://anime1.one/",
                 "https://anime1.one/203/",
@@ -220,18 +302,15 @@ class SourceStatusTests(unittest.TestCase):
                 self.subTest(description=description, expected=expected),
                 patch("time.sleep") as sleep,
                 patch("sys.stdout", new_callable=StringIO) as stdout,
-                patch(
-                    "requests.Session.request",
-                    side_effect=[
-                        home,
-                        episode,
-                        response(MASTER),
-                        first_variant,
-                        home,
-                        episode,
-                        response(MASTER),
-                        second_variant,
-                    ],
+                mock_http(
+                    home,
+                    episode,
+                    response(MASTER),
+                    first_variant,
+                    home,
+                    episode,
+                    response(MASTER),
+                    second_variant,
                 ) as request,
             ):
                 status, detail = retry("anime1.cc")
@@ -240,7 +319,7 @@ class SourceStatusTests(unittest.TestCase):
                 self.assertIn("30 秒後再檢查一次", stdout.getvalue())
                 sleep.assert_called_once_with(30)
                 self.assertEqual(
-                    [call.kwargs.get("url") or call.args[1] for call in request.call_args_list],
+                    [call.args[0].url for call in request.call_args_list],
                     [
                         "https://anime1.cc/",
                         "https://anime1.cc/123-1-2",
