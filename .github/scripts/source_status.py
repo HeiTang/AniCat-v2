@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import socket
-import ssl
 import sys
 import time
 from collections.abc import Iterator
@@ -14,7 +12,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from html.parser import HTMLParser
-from http.client import IncompleteRead
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse, urlsplit
@@ -77,9 +74,10 @@ def read_sources(index: Path) -> dict[str, str]:
     return sources
 
 
-def on_source(url: str, host: str) -> bool:
+def on_source(url: str, host: str, *, allow_http: bool = False) -> bool:
     target = urlsplit(url)
-    return target.scheme == "https" and target.netloc in {host, f"www.{host}"}
+    schemes = {"http", "https"} if allow_http else {"https"}
+    return target.scheme in schemes and target.netloc in {host, f"www.{host}"}
 
 
 class AccessError(Exception):
@@ -150,7 +148,6 @@ def error_chain(error: BaseException) -> Iterator[BaseException]:
 
 def access_failed(error: Exception, status_code: int | None) -> bool:
     import requests
-    from urllib3.exceptions import HTTPError
 
     from anicat.errors import FetchError
 
@@ -159,20 +156,7 @@ def access_failed(error: Exception, status_code: int | None) -> bool:
         isinstance(error, FetchError) and status_code is not None and 300 <= status_code < 400
     )
     return rejected_redirect or any(
-        isinstance(
-            cause,
-            (
-                AccessError,
-                requests.RequestException,
-                HTTPError,
-                socket.gaierror,
-                ssl.SSLError,
-                ConnectionError,
-                TimeoutError,
-                IncompleteRead,
-            ),
-        )
-        for cause in error_chain(error)
+        isinstance(cause, (AccessError, requests.RequestException)) for cause in error_chain(error)
     )
 
 
@@ -247,7 +231,11 @@ def probe(host: str) -> tuple[Status, str]:
             nonlocal request_host, status_code
             request_host = request_hostname(request.url)
             status_code = None
-            if self.source_host and request.url and not on_source(request.url, self.source_host):
+            if (
+                self.source_host
+                and request.url
+                and not on_source(request.url, self.source_host, allow_http=True)
+            ):
                 raise AccessError("跨站轉址")
             # Redirects call send again. The hook runs before requests reads the body.
             if record_response not in request.hooks["response"]:
@@ -257,7 +245,21 @@ def probe(host: str) -> tuple[Status, str]:
     def get_playlist(url: str, **kwargs: Any) -> requests.Response:
         # Match requests.get's fresh session for each playlist fetch.
         with ProbeSession() as session:
-            return session.get(url, **kwargs)
+            # Reject URLs supplied by the parser before following any HTTP redirects.
+            try:
+                prepared = requests.Request("GET", url).prepare()
+                session.get_adapter(prepared.url or "")
+            except ValueError:
+                raise DownloadError("invalid HLS playlist URL") from None
+            response = session.get(url, **kwargs)
+            content_type = (
+                response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+            )
+            header = response.text.lstrip("\ufeff \t\r\n").partition("\n")[0].rstrip("\r")
+            if content_type == "text/html" or header != "#EXTM3U":
+                with response:
+                    raise AccessError("未收到 HLS 播放清單")
+            return response
 
     def context() -> str:
         path = urlparse(episode_url).path if episode_url else "未選定"
@@ -299,7 +301,7 @@ def probe(host: str) -> tuple[Status, str]:
         except Exception as error:
             if access_failed(error, status_code):
                 status = Status.UNVERIFIED
-            elif isinstance(error, (ParseError, DownloadError)):
+            elif isinstance(error, (ParseError, DownloadError, ValueError)):
                 status = Status.PARSE_FAILED
             else:
                 raise RuntimeError(f"來源檢查程式錯誤（{stage}／{type(error).__name__}）") from None
@@ -313,7 +315,7 @@ def probe_with_retry(host: str) -> tuple[Status, str]:
     print(f"{host}: {status} ({detail}) · 30 秒後再檢查一次", flush=True)
     time.sleep(30)
     second_status, second_detail = probe(host)
-    if second_status == Status.PARSE_FAILED and status != Status.PARSE_FAILED:
+    if second_status not in (Status.HEALTHY, status):
         return Status.UNVERIFIED, f"首輪 {status}（{detail}） · 次輪 {second_detail}"
     return second_status, second_detail
 

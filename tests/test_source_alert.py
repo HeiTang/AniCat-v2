@@ -109,9 +109,11 @@ class SourceAlertTests(unittest.TestCase):
         )
         with TemporaryDirectory() as directory:
             fake_gh = Path(directory) / "gh"
+            python = Path(directory) / "test python"
+            python.symlink_to(sys.executable)
             log = Path(directory) / "calls.jsonl"
-            fake_gh.write_text(
-                f"#!{sys.executable}\n"
+            fake_gh.write_text('#!/bin/sh\nexec "$FAKE_GH_PYTHON" "$0.py" "$@"\n', encoding="utf-8")
+            fake_gh.with_suffix(".py").write_text(
                 "import json, os, sys\n"
                 "with open(os.environ['FAKE_GH_LOG'], 'a') as log:\n"
                 "    print(json.dumps(sys.argv[1:]), file=log)\n"
@@ -129,6 +131,7 @@ class SourceAlertTests(unittest.TestCase):
                             "ANICAT_SOURCE_HEALTH": json.dumps(results),
                             "GITHUB_REPOSITORY": REPO,
                             "FAKE_OPEN_ISSUE": issue,
+                            "FAKE_GH_PYTHON": str(python),
                             "FAKE_GH_LOG": str(log),
                             "PATH": directory,
                         },
