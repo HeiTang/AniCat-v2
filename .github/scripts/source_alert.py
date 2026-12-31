@@ -9,12 +9,13 @@ from typing import Literal
 
 TITLE = "AniCat 來源功能異常"
 BOT = "github-actions[bot]"
-STATES = {"正常", "解析失敗", "無法連線"}
+ALERT_STATES = {"解析失敗", "無法連線"}
+STATES = ALERT_STATES | {"正常", "無法驗證"}
 Action = Literal["open", "update", "close", "none"]
 
 
 def issue_action(current: Mapping[str, tuple[str, str]], open_issue: int | None) -> Action:
-    if all(status == "正常" for status, _ in current.values()):
+    if not any(status in ALERT_STATES for status, _ in current.values()):
         return "close" if open_issue is not None else "none"
     return "update" if open_issue is not None else "open"
 
@@ -61,7 +62,14 @@ def main() -> None:
     action = issue_action(current, open_issue)
     print(f"來源通知：{action}")
 
-    lines = ["所有受監測來源已恢復。" if action == "close" else "來源功能檢查結果", ""]
+    heading = "來源功能檢查結果"
+    if action == "close":
+        heading = (
+            "所有受監測來源已恢復。"
+            if all(status == "正常" for status, _ in current.values())
+            else "本次來源檢查未觸發告警，以下列出各站最新狀態。"
+        )
+    lines = [heading, ""]
     for host, (status, detail) in current.items():
         lines.append(f"- `{host}`：{status}（{detail}）")
     if run_id := os.environ.get("GITHUB_RUN_ID"):

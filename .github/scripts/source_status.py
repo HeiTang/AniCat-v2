@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from html.parser import HTMLParser
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urljoin, urlparse, urlsplit
@@ -26,6 +30,7 @@ WEBSITE = Path(__file__).resolve().parents[2] / "website/index.html"
 class Status(StrEnum):
     HEALTHY = "正常"
     PARSE_FAILED = "解析失敗"
+    UNVERIFIED = "無法驗證"
     UNREACHABLE = "無法連線"
     UNAVAILABLE = "異常"
     RETIRED = "停運"
@@ -34,6 +39,7 @@ class Status(StrEnum):
 COLORS = {
     Status.HEALTHY: "#237142",
     Status.PARSE_FAILED: "#925000",
+    Status.UNVERIFIED: "#335c9b",
     Status.UNREACHABLE: "#a62626",
     Status.UNAVAILABLE: "#925000",
     Status.RETIRED: "#6e7781",
@@ -76,23 +82,24 @@ def on_source(url: str, host: str) -> bool:
     return target.scheme == "https" and target.netloc in {host, f"www.{host}"}
 
 
+class AccessError(Exception):
+    """The probe could not obtain a usable upstream response."""
+
+
 def site_page(client: Anime1Client, url: str, host: str) -> tuple[str, str]:
     """Fetch source HTML, following at most one HTTPS redirect within the site."""
-    from anicat.errors import FetchError
-
     for _ in range(2):
         if not on_source(url, host):
-            raise FetchError("跨站轉址")
+            raise AccessError("跨站轉址")
         with client.request("GET", url, allow_redirects=False) as response:
-            if response.headers.get("cf-mitigated") == "challenge":
-                raise FetchError("Cloudflare 驗證")
             if response.is_redirect:
-                url = urljoin(url, response.headers["Location"])
+                try:
+                    url = urljoin(url, response.headers["Location"])
+                except ValueError as error:
+                    raise AccessError("無效轉址") from error
                 continue
-            if not 200 <= response.status_code < 300:
-                raise FetchError(f"HTTP {response.status_code}")
             return response.text, url
-    raise FetchError("轉址次數超出限制")
+    raise AccessError("轉址次數超出限制")
 
 
 def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str | None]:
@@ -130,32 +137,64 @@ def request_hostname(url: str | None) -> str | None:
     return None
 
 
+def error_chain(error: BaseException) -> Iterator[BaseException]:
+    seen = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or (
+            current.__context__ if not current.__suppress_context__ else None
+        )
+
+
+def access_failed(error: Exception, status_code: int | None) -> bool:
+    import requests
+    from urllib3.exceptions import HTTPError
+
+    from anicat.errors import FetchError
+
+    # Anime1Client rejects redirects for anime1.one HTML without a request exception.
+    rejected_redirect = (
+        isinstance(error, FetchError) and status_code is not None and 300 <= status_code < 400
+    )
+    return rejected_redirect or any(
+        isinstance(
+            cause,
+            (
+                AccessError,
+                requests.RequestException,
+                HTTPError,
+                socket.gaierror,
+                ssl.SSLError,
+                ConnectionError,
+                TimeoutError,
+                IncompleteRead,
+            ),
+        )
+        for cause in error_chain(error)
+    )
+
+
 def failure_detail(error: Exception, status_code: int | None = None) -> str:
     import requests
 
     from anicat.errors import DownloadError, FetchError, ParseError
 
-    cause = error.__cause__ if error.__cause__ is not None else error
+    chain = list(error_chain(error))
+    cause = next((item for item in chain if isinstance(item, requests.RequestException)), error)
     reason = None
     kind = type(cause).__name__
     if isinstance(cause, requests.RequestException):
-        root = cause
-        seen = {id(root)}
-        while next_error := root.__cause__ or (
-            root.__context__ if not root.__suppress_context__ else None
-        ):
-            if id(next_error) in seen:
-                break
-            seen.add(id(next_error))
-            root = next_error
+        root = chain[-1]
         if root is not cause:
             kind = f"{kind}({type(root).__name__})"
         if cause.response is not None:
             with cause.response as response:
                 status_code = response.status_code
-                if response.headers.get("cf-mitigated") == "challenge":
+                if response.headers.get("cf-mitigated", "").lower() == "challenge":
                     reason = "Cloudflare 驗證"
-    elif isinstance(error, (DownloadError, FetchError, ParseError)) and cause is error:
+    elif isinstance(error, (AccessError, DownloadError, FetchError, ParseError)):
         # AniCat's static reasons precede any upstream data after the colon.
         prefix = str(error).partition(":")[0]
         if re.fullmatch(r"[\w ()#;=-]+", prefix):
@@ -171,6 +210,7 @@ def probe(host: str) -> tuple[Status, str]:
 
     from anicat.client import Anime1Client
     from anicat.constants import DEFAULT_READ_TIMEOUT
+    from anicat.errors import DownloadError, ParseError
     from anicat.extractor import Anime1Extractor
     from anicat.hls_downloader import _validate_hls_sources
 
@@ -181,12 +221,34 @@ def probe(host: str) -> tuple[Status, str]:
     def record_response(response: requests.Response, **kwargs: Any) -> None:
         nonlocal status_code
         status_code = response.status_code
+        complete = 200 <= response.status_code < 300 and response.status_code != 206
+        redirect = response.is_redirect and bool(response.headers["Location"])
+        if response.headers.get("cf-mitigated", "").lower() == "challenge" or not (
+            complete or redirect
+        ):
+            with response:
+                raise requests.HTTPError(response=response)
 
     class ProbeSession(requests.Session):
+        def __init__(self, source_host: str | None = None) -> None:
+            super().__init__()
+            self.source_host = source_host
+
+        def get_redirect_target(self, response: requests.Response) -> str | None:
+            try:
+                target = super().get_redirect_target(response)
+                if target:
+                    urljoin(response.url, target)
+                return target
+            except ValueError as error:
+                raise AccessError("無效轉址") from error
+
         def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
             nonlocal request_host, status_code
             request_host = request_hostname(request.url)
             status_code = None
+            if self.source_host and request.url and not on_source(request.url, self.source_host):
+                raise AccessError("跨站轉址")
             # Redirects call send again. The hook runs before requests reads the body.
             if record_response not in request.hooks["response"]:
                 request.register_hook("response", record_response)
@@ -201,11 +263,13 @@ def probe(host: str) -> tuple[Status, str]:
         path = urlparse(episode_url).path if episode_url else "未選定"
         return f" · 單集 {path} · 主機 {request_host or '未知'}"
 
-    with Anime1Client(session=ProbeSession(), timeout=(8, 12), retries=0) as client:
+    with Anime1Client(session=ProbeSession(host), timeout=(8, 12), retries=0) as client:
         client.session.max_redirects = 2
         try:
             homepage, home_url = site_page(client, f"https://{host}/", host)
         except Exception as error:
+            if not access_failed(error, status_code):
+                raise RuntimeError(f"來源檢查程式錯誤（首頁／{type(error).__name__}）") from None
             return Status.UNREACHABLE, f"首頁：{failure_detail(error, status_code)}{context()}"
 
         stage = "選集"
@@ -233,7 +297,13 @@ def probe(host: str) -> tuple[Status, str]:
                 f" · 主機 {request_host or '未知'}",
             )
         except Exception as error:
-            return Status.PARSE_FAILED, f"{stage}：{failure_detail(error, status_code)}{context()}"
+            if access_failed(error, status_code):
+                status = Status.UNVERIFIED
+            elif isinstance(error, (ParseError, DownloadError)):
+                status = Status.PARSE_FAILED
+            else:
+                raise RuntimeError(f"來源檢查程式錯誤（{stage}／{type(error).__name__}）") from None
+            return status, f"{stage}：{failure_detail(error, status_code)}{context()}"
 
 
 def probe_with_retry(host: str) -> tuple[Status, str]:
@@ -242,7 +312,10 @@ def probe_with_retry(host: str) -> tuple[Status, str]:
         return status, detail
     print(f"{host}: {status} ({detail}) · 30 秒後再檢查一次", flush=True)
     time.sleep(30)
-    return probe(host)
+    second_status, second_detail = probe(host)
+    if second_status == Status.PARSE_FAILED and status != Status.PARSE_FAILED:
+        return Status.UNVERIFIED, f"首輪 {status}（{detail}） · 次輪 {second_detail}"
+    return second_status, second_detail
 
 
 def badge(label: str, background: str, *, width: int = 68, foreground: str = "#fff") -> str:
