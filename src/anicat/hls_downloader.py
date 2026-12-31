@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -47,12 +48,14 @@ class HlsManifest:
     segments: tuple[SegmentSpec, ...] | None = None
 
 
-def _fetch_playlist(url: str, episode: Episode, timeout: float) -> str:
+def _fetch_playlist(
+    url: str, episode: Episode, timeout: float, get: Callable[..., requests.Response]
+) -> str:
     """Fetch one HLS playlist while preserving the episode request context."""
 
     response: requests.Response | None = None
     try:
-        response = requests.get(
+        response = get(
             url,
             headers={"Referer": urldefrag(episode.page_url).url},
             cookies=dict(episode.cookies),
@@ -125,18 +128,25 @@ def _playlist_duration(playlist: str) -> float | None:
     return sum(durations) if durations else None
 
 
-def _validate_hls_sources(playlist_url: str, episode: Episode, timeout: float) -> HlsManifest:
+def _validate_hls_sources(
+    playlist_url: str,
+    episode: Episode,
+    timeout: float,
+    *,
+    get: Callable[..., requests.Response] | None = None,
+) -> HlsManifest:
     """Inspect the final media playlist before making an MP4."""
 
+    get = requests.get if get is None else get
     current_url = playlist_url
-    playlist = _fetch_playlist(current_url, episode, timeout)
+    playlist = _fetch_playlist(current_url, episode, timeout, get)
     for _ in range(_MAX_MASTER_VARIANT_DEPTH):
         variants = _playlist_variants(playlist)
         if not variants:
             break
         _, variant = max(variants, key=lambda item: item[0])
         current_url = urljoin(current_url, variant)
-        playlist = _fetch_playlist(current_url, episode, timeout)
+        playlist = _fetch_playlist(current_url, episode, timeout, get)
 
     if "#EXT-X-ENDLIST" not in playlist:
         raise DownloadError(f"HLS playlist is not complete: {current_url}")

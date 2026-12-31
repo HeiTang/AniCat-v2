@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,8 +12,8 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import TYPE_CHECKING
-from urllib.parse import urljoin, urlsplit
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin, urlparse, urlsplit
 from xml.sax.saxutils import escape
 
 if TYPE_CHECKING:
@@ -117,52 +118,95 @@ def listing_links(html: str, base_url: str, host: str) -> tuple[str | None, str 
     return None, season_url
 
 
-def failure_detail(error: Exception) -> str:
+def request_hostname(url: str | None) -> str | None:
+    if not isinstance(url, str):
+        return None
+    try:
+        hostname = urlsplit(url).hostname
+    except ValueError:
+        return None
+    if hostname and re.fullmatch(r"[a-z0-9._:-]+", hostname):
+        return hostname
+    return None
+
+
+def failure_detail(error: Exception, status_code: int | None = None) -> str:
     import requests
 
     from anicat.errors import DownloadError, FetchError, ParseError
 
-    if isinstance(error, (DownloadError, FetchError, ParseError)) and error.__cause__ is None:
-        # Provider errors put potentially signed URLs after the first colon.
-        return str(error).partition(":")[0]
-
     cause = error.__cause__ if error.__cause__ is not None else error
-    if not isinstance(cause, requests.RequestException):
-        return type(cause).__name__
-
-    root = cause
-    seen = {id(root)}
-    while next_error := root.__cause__ or (
-        root.__context__ if not root.__suppress_context__ else None
-    ):
-        if id(next_error) in seen:
-            break
-        seen.add(id(next_error))
-        root = next_error
+    reason = None
     kind = type(cause).__name__
-    if root is not cause:
-        kind = f"{kind}({type(root).__name__})"
+    if isinstance(cause, requests.RequestException):
+        root = cause
+        seen = {id(root)}
+        while next_error := root.__cause__ or (
+            root.__context__ if not root.__suppress_context__ else None
+        ):
+            if id(next_error) in seen:
+                break
+            seen.add(id(next_error))
+            root = next_error
+        if root is not cause:
+            kind = f"{kind}({type(root).__name__})"
+        if cause.response is not None:
+            with cause.response as response:
+                status_code = response.status_code
+                if response.headers.get("cf-mitigated") == "challenge":
+                    reason = "Cloudflare 驗證"
+    elif isinstance(error, (DownloadError, FetchError, ParseError)) and cause is error:
+        # AniCat's static reasons precede any upstream data after the colon.
+        prefix = str(error).partition(":")[0]
+        if re.fullmatch(r"[\w ()#;=-]+", prefix):
+            reason = prefix
 
-    if cause.response is not None:
-        with cause.response as response:
-            if response.headers.get("cf-mitigated") == "challenge":
-                return f"Cloudflare 驗證（{kind}）"
-            return f"HTTP {response.status_code}（{kind}）"
-    return kind
+    http = f"HTTP {status_code}" if status_code is not None else None
+    detail = " · ".join(part for part in (reason, http if http != reason else None) if part)
+    return f"{detail}（{kind}）" if detail else kind
 
 
 def probe(host: str) -> tuple[Status, str]:
+    import requests
+
     from anicat.client import Anime1Client
     from anicat.constants import DEFAULT_READ_TIMEOUT
     from anicat.extractor import Anime1Extractor
     from anicat.hls_downloader import _validate_hls_sources
 
-    with Anime1Client(timeout=(8, 12), retries=0) as client:
+    episode_url = None
+    request_host = None
+    status_code = None
+
+    def record_response(response: requests.Response, **kwargs: Any) -> None:
+        nonlocal status_code
+        status_code = response.status_code
+
+    class ProbeSession(requests.Session):
+        def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+            nonlocal request_host, status_code
+            request_host = request_hostname(request.url)
+            status_code = None
+            # Redirects call send again. The hook runs before requests reads the body.
+            if record_response not in request.hooks["response"]:
+                request.register_hook("response", record_response)
+            return super().send(request, **kwargs)
+
+    def get_playlist(url: str, **kwargs: Any) -> requests.Response:
+        # Match requests.get's fresh session for each playlist fetch.
+        with ProbeSession() as session:
+            return session.get(url, **kwargs)
+
+    def context() -> str:
+        path = urlparse(episode_url).path if episode_url else "未選定"
+        return f" · 單集 {path} · 主機 {request_host or '未知'}"
+
+    with Anime1Client(session=ProbeSession(), timeout=(8, 12), retries=0) as client:
         client.session.max_redirects = 2
         try:
             homepage, home_url = site_page(client, f"https://{host}/", host)
         except Exception as error:
-            return Status.UNREACHABLE, failure_detail(error)
+            return Status.UNREACHABLE, f"首頁：{failure_detail(error, status_code)}{context()}"
 
         stage = "選集"
         try:
@@ -171,18 +215,25 @@ def probe(host: str) -> tuple[Status, str]:
                 listing, listing_url = site_page(client, season_url, host)
                 episode_url, _ = listing_links(listing, listing_url, host)
             if episode_url is None:
-                return Status.PARSE_FAILED, "找不到單集連結"
+                return (
+                    Status.PARSE_FAILED,
+                    f"{stage}：找不到單集連結 · HTTP {status_code}{context()}",
+                )
 
             stage = "解析播放器"
             episode = Anime1Extractor(client).episode(episode_url)
 
             stage = "驗證播放清單"
             manifest = _validate_hls_sources(
-                episode.stream_url, episode, timeout=DEFAULT_READ_TIMEOUT
+                episode.stream_url, episode, timeout=DEFAULT_READ_TIMEOUT, get=get_playlist
             )
-            return Status.HEALTHY, f"HLS 媒體播放清單已驗證（{manifest.segment_count} 段）"
+            return (
+                Status.HEALTHY,
+                f"HLS 媒體播放清單已驗證（{manifest.segment_count} 段）"
+                f" · 主機 {request_host or '未知'}",
+            )
         except Exception as error:
-            return Status.PARSE_FAILED, f"{stage}：{failure_detail(error)}"
+            return Status.PARSE_FAILED, f"{stage}：{failure_detail(error, status_code)}{context()}"
 
 
 def probe_with_retry(host: str) -> tuple[Status, str]:
