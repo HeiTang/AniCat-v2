@@ -1,8 +1,10 @@
 import json
 import runpy
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, call, patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / ".github/scripts/source_alert.py"
@@ -12,9 +14,13 @@ TITLE = ALERT["TITLE"]
 
 HEALTHY = {"anime1.cc": {"status": "正常", "detail": "HLS 媒體播放清單已驗證"}}
 FAILING = {
-    "anime1.cc": {"status": "解析失敗", "detail": "驗證播放清單：HTTP 404"},
+    "anime1.cc": {"status": "解析失敗", "detail": "HLS playlist is not complete"},
     "anime1.in": {"status": "無法連線", "detail": "HTTP 503"},
     "anime1.one": {"status": "正常", "detail": "HLS 媒體播放清單已驗證"},
+}
+UNVERIFIED = {
+    **HEALTHY,
+    "anime1.in": {"status": "無法驗證", "detail": "驗證播放清單：HTTP 404"},
 }
 
 
@@ -36,7 +42,7 @@ class SourceAlertTests(unittest.TestCase):
     def test_issue_lifecycle_including_failure_on_first_run(self):
         failed_body = (
             "來源功能檢查結果\n\n"
-            "- `anime1.cc`：解析失敗（驗證播放清單：HTTP 404）\n"
+            "- `anime1.cc`：解析失敗（HLS playlist is not complete）\n"
             "- `anime1.in`：無法連線（HTTP 503）\n"
             "- `anime1.one`：正常（HLS 媒體播放清單已驗證）"
         )
@@ -90,6 +96,81 @@ class SourceAlertTests(unittest.TestCase):
                     ALERT["main"]()
                 self.assertEqual(gh.call_args_list[0].args[:2], ("api", "--paginate"))
                 self.assertEqual(gh.call_args_list[1:], [expected] if expected else [])
+
+    def test_cli_reconciliation_with_fake_gh(self):
+        cases = (
+            (UNVERIFIED, "", "none", None),
+            (UNVERIFIED, "15", "close", "close"),
+            (HEALTHY, "15", "close", "close"),
+            ({"anime1.cc": FAILING["anime1.cc"]}, "", "open", "create"),
+            ({"anime1.cc": FAILING["anime1.cc"]}, "15", "update", "comment"),
+            ({"anime1.in": FAILING["anime1.in"]}, "", "open", "create"),
+            ({"anime1.in": FAILING["anime1.in"]}, "15", "update", "comment"),
+        )
+        with TemporaryDirectory() as directory:
+            fake_gh = Path(directory) / "gh"
+            python = Path(directory) / "test python"
+            python.symlink_to(sys.executable)
+            log = Path(directory) / "calls.jsonl"
+            fake_gh.write_text('#!/bin/sh\nexec "$FAKE_GH_PYTHON" "$0.py" "$@"\n', encoding="utf-8")
+            fake_gh.with_suffix(".py").write_text(
+                "import json, os, sys\n"
+                "with open(os.environ['FAKE_GH_LOG'], 'a') as log:\n"
+                "    print(json.dumps(sys.argv[1:]), file=log)\n"
+                "if sys.argv[1] == 'api':\n"
+                "    print(os.environ['FAKE_OPEN_ISSUE'])\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            for results, issue, action, mutation in cases:
+                with self.subTest(results=results, issue=issue):
+                    log.write_text("", encoding="utf-8")
+                    completed = subprocess.run(
+                        [sys.executable, str(SCRIPT)],
+                        env={
+                            "ANICAT_SOURCE_HEALTH": json.dumps(results),
+                            "GITHUB_REPOSITORY": REPO,
+                            "FAKE_OPEN_ISSUE": issue,
+                            "FAKE_GH_PYTHON": str(python),
+                            "FAKE_GH_LOG": str(log),
+                            "PATH": directory,
+                        },
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    calls = [json.loads(line) for line in log.read_text().splitlines()]
+                    self.assertIn(f"來源通知：{action}", completed.stdout)
+                    self.assertEqual(calls[0][:2], ["api", "--paginate"])
+                    self.assertEqual(
+                        [args[:2] for args in calls[1:]], [["issue", mutation]] if mutation else []
+                    )
+                    if mutation == "close":
+                        self.assertIn("--comment", calls[1])
+                        for host, result in results.items():
+                            self.assertIn(f"`{host}`：{result['status']}", calls[1][-1])
+                        if results == UNVERIFIED:
+                            self.assertNotIn("所有受監測來源已恢復", calls[1][-1])
+
+    def test_invalid_health_fails_before_gh_lookup(self):
+        for raw in (
+            "{",
+            "[]",
+            "{}",
+            '{"anime1.in":null}',
+            '{"anime1.in":{"status":"異常","detail":"unknown"}}',
+            '{"anime1.in":{"status":1,"detail":"wrong type"}}',
+            '{"anime1.in":{"status":"無法驗證","detail":null}}',
+            '{"anime1.in":{"status":"正常"}}',
+        ):
+            with (
+                self.subTest(raw=raw),
+                patch.dict("os.environ", {"ANICAT_SOURCE_HEALTH": raw}, clear=True),
+                patch("subprocess.run") as gh,
+                self.assertRaises(SystemExit),
+            ):
+                runpy.run_path(str(SCRIPT), run_name="__main__")
+            gh.assert_not_called()
 
     def test_empty_health_fails_the_job_without_reconciling_an_issue(self):
         with (
